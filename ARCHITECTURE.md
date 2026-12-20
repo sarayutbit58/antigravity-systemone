@@ -64,28 +64,33 @@ graph TD
 ## 3. Component Breakdown
 
 ### 3.1. CLI Core (`index.mjs`)
-- **Flag Parser (`parseFlags`)**: Separates wrapper-level flags (`--verbose`, `--dry-run`, `--dashboard`) from standard `agy` arguments (`-p`, `-i`, `--effort`).
-- **Prompt Extractor (`extractUserPrompt`)**: Safely parses the user's intent across all flag variations.
+- **Flag Parser (`parseFlags`)**: Separates wrapper-level flags (`--verbose`, `--dry-run`, `--dashboard`, `--compress`) from standard `agy` arguments (`-p`, `-i`, `--effort`).
+- **Prompt Extractor & Rewriter (`extractUserPrompt`, `replaceUserPromptInArgs`)**: Safely parses and replaces user intent across flag styles (`-p`, `--prompt`, key=value, interactive, positional).
+- **Context Compressor & Token Pruner (`prunePromptTokens`, `compressContext`, `queryJevCompressor`)**: Protects fenced and inline code blocks via nonce sentinels, strips non-directive HTML comments, collapses repetitive tool logs, Docker layer downloads, and Node/Python internal runtime stack frames, while preserving sequential user instructions.
+- **Parallel Execution**: Runs `inferEffortLevel()` and `queryJevRouter()` in parallel via `Promise.all`; skips `saveTelemetry()` during `--dry-run`.
 - **Skill Discovery Engine (`scanSkills`)**:
   - Hierarchically searches `.agents/skills` (workspace), `~/.agents/skills` (global user), and `~/.gemini/config/skills` (global config).
-  - Parses YAML frontmatter (`name`, `description`).
-  - **Defensive Fallback**: If a skill's description contains placeholder text (e.g. `"One sentence - what this skill does"`), it automatically extracts the first paragraph from the markdown body to prevent router hallucinations.
+  - Parses YAML frontmatter (`name`, `description`) with a markdown-body fallback for placeholder descriptions.
 - **Dynamic Config Lifecycle (`createSkillsConfig` & `restoreSkillsConfig`)**:
-  - Dynamically creates or updates `.agents/skills.json`.
-  - When matching skills are selected, configures `include_only: [matchedSkills]`.
-  - In general mode, configures `exclude: [".*"]`.
-  - Registers cleanup handlers on `process.on('exit')`, `SIGINT`, `SIGTERM`, and `uncaughtException` to guarantee workspace integrity.
+  - Dynamically updates `.agents/skills.json` covering all 3 skill roots (`~/.gemini/config/skills`, `~/.agents/skills`, `.agents/skills`).
+  - Registers cleanup handlers on `exit`, `SIGINT`, `SIGTERM`, and `uncaughtException`.
+- **Atomic Storage & Real Savings (`atomicWriteJson`, `computeSavings`)**:
+  - Resolves data paths through `getAgySmartHome()` (overridable via `AGY_SMART_HOME`).
+  - Writes JSON atomically via temp file + rename and backs up corrupt files (`*.corrupt-<ts>.json`) instead of overwriting history.
+  - Computes real excluded-skill token savings from metadata (`estimateTokens(name + " " + description)`), returning `0` on router errors.
 
 ### 3.2. IDE PreInvocation Hook (`hook.mjs`)
 - Integrates directly with Antigravity IDE without altering user CLI habits.
-- Reads execution metadata over `stdin` (`transcriptPath`).
-- **`stepIndex` Deduplication**: Antigravity IDE invokes hooks on every tool call cycle. `hook.mjs` checks `step_index` so Jev is only evaluated once per user prompt, avoiding duplicate API calls during multi-step tool execution.
+- Reads execution metadata over `stdin` (`transcriptPath`) and detects model switches via `extractTranscriptModel()`.
+- **`stepIndex` Deduplication**: Checks `(stepIndex, prompt)` tuples so Jev runs once per user prompt instead of on every tool call cycle.
+- Writes `schemaVersion: 2` telemetry entries with `rawProbabilities`, `computeSavings()`, and compression metrics.
 
 ### 3.3. Web Performance Dashboard (`dashboard.mjs`)
-- Single-file native Node.js HTTP server (defaults to port `3737`).
-- Zero build tools or npm dependencies; renders a responsive Bootstrap 5 interface.
-- Real-time SVG speedometer gauges for latency, token efficiency, and cumulative savings.
-- Interactive **Installed Skills Catalog & Routing Matrix** with real-time sensitivity sliders and one-click test queries.
+- Single-file native Node.js HTTP server bound strictly to `127.0.0.1` (default port `3737`).
+- Flip7 Design System light theme (teal-coral-gold palette, cream inputs, colored glow elevation, 3-layer header logo) plus a compact 290px desktop PiP overlay (`#pipWidget`).
+- Real-time SSE stream (`/api/events`) with `fs.watch` updates and 2s polling fallback.
+- Centralized `normalizeEntry()` for `schemaVersion: 2` and legacy v1 rows; excludes error rows from savings, general-mode counts, and average latency (`errorCount` exposed).
+- Interactive **Installed Skills Catalog & Routing Matrix** with HTML-escaped rendering, `data-*` handlers, sensitivity sliders, and unbiased auto-calibration (`POST /api/config/calibrate`).
 
 ---
 
@@ -120,21 +125,21 @@ Short conversational follow-ups (e.g. `"continue"`, `"fix this"`, `"next"`) natu
 If true, state is enriched:
 $$\text{State} = \text{"[Previous Topic: \""} + \text{prevContext} + \text{"\"] Current Request: \"" } + \text{prompt} + \text{"\""}$$
 
-### 4.3. Skill Sensitivity Multipliers (`skillWeights`)
-Users can configure per-skill multipliers ($0.5\times$ to $1.5\times$) in `agy-smart.config.json` to prioritize favored frameworks or dampen noisy skills.
+### 4.3. Skill Sensitivity Multipliers (`skillWeights`) & Auto-Calibration
+Users can configure per-skill multipliers ($0.1\times$ to $2.0\times$) in `agy-smart.config.json` or run `calibrateSkills()` / `POST /api/config/calibrate`.
 
 The effective probability $P_{\text{eff}}$ is computed as:
 $$P_{\text{eff}} = \min\left(\frac{\operatorname{round}(P_{\text{raw}} \times W \times 100)}{100},\; 1.0\right)$$
 where $W \in [0.1, 2.0]$ is clamped from `config.skillWeights[skillName] ?? 1.0`.
 
-A skill is included if:
-$$P_{\text{eff}} \ge \text{threshold}$$
-Candidates are sorted descending by $P_{\text{eff}}$ and sliced to $\text{maxSkills}$.
+Both weighted `probabilities` and unweighted `rawProbabilities` are stored in `schemaVersion: 2` telemetry. `calibrateSkills()` evaluates `rawProbabilities` when available so repeated calibration does not compound prior weight multipliers.
 
 ---
 
 ## 5. Security & Isolation Invariants
 
 1. **API Key Isolation**: `TYPESAFE_API_KEY` is loaded strictly into local memory via Node's native `process.loadEnvFile`. It is never written to telemetry, logs, or git-tracked files.
-2. **Process Sandboxing**: The child process (`agy.exe`) inherits standard I/O streams directly (`stdio: "inherit"`), preserving all native terminal TUI features, interactive prompts, and ANSI formatting.
-3. **Graceful Degradation**: If the network times out ($>2000\text{ms}$) or the API key is missing, `agy-smart` logs a warning and launches `agy` unhindered with default skill configurations.
+2. **Localhost-Only Dashboard**: `dashboard.mjs` binds to `127.0.0.1`, drops `Access-Control-Allow-Origin: *`, and rejects cross-origin `POST`/`OPTIONS` requests with HTTP `403`.
+3. **XSS Protection**: All dynamic values rendered in the dashboard HTML are escaped via `escapeHtml()`, and interactive buttons pass payloads through `data-*` attributes.
+4. **Data Integrity & Test Isolation**: `atomicWriteJson()` prevents partial/truncated JSON under concurrent writes, corrupt files are backed up rather than overwritten, no fake `seed-*` rows are generated, and tests isolate writes via `AGY_SMART_HOME`.
+5. **Process Sandboxing & Graceful Degradation**: The child process (`agy.exe`) inherits `stdio: "inherit"`, and network timeouts or missing API keys fall back cleanly with `0` reported skill token savings.

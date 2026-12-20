@@ -2,14 +2,13 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as os from "node:os";
-import { scanSkills, queryJevRouter, inferEffortLevel, stripSlashCommands, extractModel, loadConfig, loadEnv } from "./index.mjs";
+import { scanSkills, queryJevRouter, inferEffortLevel, stripSlashCommands, extractModel, loadConfig, loadEnv, prunePromptTokens, estimateTokens, computeSavings, getTelemetryPath } from "./index.mjs";
 import { saveTelemetry, extractModelFromSettings, detectActiveModelRealtime } from "./dashboard.mjs";
 
 // ponytail: PreInvocation fires on every model invocation (each tool-call cycle),
 // not once per user message. Dedup by checking if recent telemetry already has
 // the exact prompt AND stepIndex to avoid cross-conversation collision.
-const TELEMETRY_PATH = path.join(os.homedir(), ".gemini", "antigravity-cli", "telemetry.json");
-export function alreadyLogged(prompt, stepIndex, telemetryPath = TELEMETRY_PATH) {
+export function alreadyLogged(prompt, stepIndex, telemetryPath = getTelemetryPath()) {
   try {
     const arr = JSON.parse(fs.readFileSync(telemetryPath, "utf8"));
     if (!arr.length) return false;
@@ -100,17 +99,31 @@ async function main() {
       if (lastUserPrompt && !alreadyLogged(lastUserPrompt, lastStepIndex)) {
         const skills = scanSkills();
         const cfg = loadConfig();
-        const [result, effortResult] = await Promise.all([
+        const threshold = cfg.compressThreshold ?? 200;
+        const autoCompress = cfg.autoCompress !== false;
+        const shouldCompress = autoCompress && typeof lastUserPrompt === "string" && lastUserPrompt.length >= threshold;
+
+        const [result, effortResult, compRes] = await Promise.all([
           queryJevRouter(lastUserPrompt, skills, cfg, undefined, prevUserPrompt),
           inferEffortLevel(lastUserPrompt, { timeoutMs: cfg.timeoutMs, prevContext: prevUserPrompt }),
+          shouldCompress ? prunePromptTokens(lastUserPrompt, { compressThreshold: threshold }) : null,
         ]);
 
-        const tokensSaved = (skills.length - result.matchedSkills.length) * 60;
+        const rawTok = estimateTokens(lastUserPrompt);
+        const compTokensSaved = compRes ? (compRes.tokensSaved ?? compRes.compressionTokensSaved ?? 0) : 0;
+        const rawTokens = compRes ? (compRes.rawTokens ?? rawTok) : rawTok;
+        const compressedTokens = compRes ? (compRes.compressedTokens ?? rawTok) : rawTok;
+        const compRatio = compRes ? (compRes.compressionRatio ?? 0) : 0;
+        const compLatency = compRes ? (compRes.latencyMs ?? 0) : 0;
+
+        const skillTokensSaved = computeSavings(skills, result);
+        const combinedTokensSaved = skillTokensSaved + compTokensSaved;
         const hasPromptSlash = /^\s*\/(?:model|mode|m)\s+([^\s]+)/i.test(lastRawPrompt);
-        const promptModel = hasPromptSlash ? extractModel([], lastRawPrompt) : "";
+        const promptModel = hasPromptSlash ? extractModel([], lastRawPrompt, "") : "";
         const explicitModel = (data.modelName && typeof data.modelName === "string" && data.modelName.toLowerCase() !== "auto") ? data.modelName : "";
-        const detectedModel = promptModel || transcriptModel || explicitModel || detectActiveModelRealtime() || "gemini-3-8-flash";
+        const detectedModel = promptModel || transcriptModel || explicitModel || detectActiveModelRealtime() || "unknown";
         saveTelemetry({
+          schemaVersion: 2,
           id: `ide-${Date.now()}`,
           timestamp: Date.now(),
           stepIndex: lastStepIndex,
@@ -122,17 +135,27 @@ async function main() {
           matchedSkills: result.matchedSkills,
           latencyMs: result.latencyMs,
           totalSkills: skills.length,
-          tokensSaved,
+          skillTokensSaved,
+          rawTokens,
+          compressedTokens,
+          compressionTokensSaved: compTokensSaved,
+          compressionRatio: compRatio,
+          compressionLatencyMs: compLatency,
+          tokensSaved: combinedTokensSaved,
           status: result.error ? "error" : (result.matchedSkills.length > 0 ? "specialized" : "general_mode"),
           probabilities: result.probabilities,
+          rawProbabilities: result.rawProbabilities || {},
           error: result.error
         });
 
-        outputData = {
-          injectSteps: [
-            { ephemeralMessage: `[Jev System 1] Reasoning effort enforced: ${effortResult.effort.toUpperCase()} (score: ${effortResult.score.toFixed(2)})` }
-          ]
-        };
+        const injectSteps = [
+          { ephemeralMessage: `[Jev System 1] Reasoning effort enforced: ${effortResult.effort.toUpperCase()} (score: ${effortResult.score.toFixed(2)})` }
+        ];
+        if (compTokensSaved > 0) {
+          injectSteps.push({ ephemeralMessage: `[Jev System 1] Context Compressor pruned ${compTokensSaved} tokens (${(compRatio * 100).toFixed(1)}% reduction)` });
+        }
+
+        outputData = { injectSteps };
       }
     }
   } catch (err) {

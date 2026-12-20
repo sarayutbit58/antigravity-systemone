@@ -64,11 +64,12 @@ sequenceDiagram
 ## ✨ Features
 
 * **Zero-Dependency Core:** Pure Node.js ESM built on native platform primitives (`fetch`, `child_process`, `loadEnvFile`).
+* **Context Compressor & Token Pruner (`--compress`):** Strips non-directive HTML comments, collapses repetitive tool logs, Docker layer downloads, and Node/Python internal runtime stack frames while preserving fenced/inline code blocks verbatim.
 * **Hybrid Context-Aware Follow-Up Routing:** Follow-up prompts (`"continue"`, `"fix this"`, `"why"`, etc.) automatically inherit topic context from previous conversation turns to prevent dropping specialized skills during multi-turn coding sessions.
-* **Skill Sensitivity Multipliers (`skillWeights`):** Fine-tune routing sensitivity per skill (`0.5x` to `1.5x`) to prioritize preferred frameworks or dampen noisy skills.
-* **Multi-Skill Calibration:** Supports 0, 1, or multiple skills per request, sorted by effective probability and capped at `maxSkills`.
-* **Real-Time Metered Web Dashboard:** Interactive Bootstrap 5 dashboard with live speedometer gauges, token savings meters, latency trend timeline, and an audit table.
-* **Interactive Live Bench & Skills Matrix:** Test prompts in the dashboard with optional prior context, adjust skill sensitivity sliders with instant persistence, and observe live Jev probability distributions in real time.
+* **Skill Sensitivity Multipliers (`skillWeights`) & Unbiased Auto-Calibration:** Fine-tune sensitivity per skill (`0.1x` to `2.0x`) or auto-calibrate via `POST /api/config/calibrate` using unweighted `rawProbabilities` so weights never compound.
+* **Flip7 Light Theme Web Dashboard:** Teal-coral-gold retro-playful Bootstrap 5 dashboard with cream inputs, colored glow elevation, live SSE stream (`/api/events`), latency/efficiency/compressor gauges, compact PiP overlay, and audit table.
+* **Accurate Telemetry & Data Integrity:** Atomic `.tmp` + rename writes with corrupt-file backup, `schemaVersion: 2` normalization, zero fake seed data, error rows excluded from savings (`errorCount` tracked), and real excluded-skill token estimates.
+* **Localhost-Only Dashboard Security:** Binds strictly to `127.0.0.1` and rejects cross-origin `POST`/`OPTIONS` requests with `403`.
 * **Native OS Integration:** Includes native wrappers for PowerShell (`.ps1`), CMD (`.cmd`), and Unix/WSL bash.
 
 ---
@@ -119,6 +120,9 @@ agy-smart --dry-run --verbose -p "Review my GitHub Actions CI workflow"
 
 # Launch the Web Performance Dashboard
 agy-smart --dashboard
+
+# Force prompt/context compression regardless of length
+agy-smart --compress -p "debug this long stack trace..."
 ```
 
 ---
@@ -132,13 +136,14 @@ agy-smart --dashboard
 # or
 npm run dashboard
 ```
-Open your browser at **`http://localhost:3737`**:
+Open your browser at **`http://127.0.0.1:3737`**:
 
-* **Response Speedometer:** Real-time gauge tracking millisecond routing latency.
-* **Context Efficiency Meter:** Cumulative percentage of tokens prevented from flooding the LLM context.
-* **Token Savings & Cost Estimator:** Real-time calculation of saved input tokens and estimated API costs.
-* **Interactive Test Bench:** Type any prompt to test live Jev System 1 classifications without launching an agent.
-* **Audit Logs:** Historical telemetry table of routing decisions.
+* **Flip7 Design System UI:** Retro-playful teal-coral-gold light theme with cream inputs, colored glow shadows, and a compact desktop PiP overlay toggle.
+* **Live SSE & Speedometer Gauges:** Real-time Server-Sent Events (`/api/events`) driving latency, skill reduction, and context compressor savings gauges (with automatic 2s polling fallback).
+* **Token Savings & Cost Estimator:** Calculates real excluded-skill token savings plus pruned prompt tokens, excluding errored router calls (`errorCount`).
+* **Interactive Test Bench:** Test prompts (with optional prior context and compression toggle) to inspect live Jev probabilities, effort scores, and token deltas.
+* **Skills Matrix & Auto-Calibration:** Adjust per-skill sensitivity sliders (`0.1x`–`2.0x`) or auto-calibrate from empirical `rawProbabilities`.
+* **Audit Logs:** Normalized `schemaVersion: 2` telemetry table with HTML-escaped rendering.
 
 ---
 
@@ -148,12 +153,15 @@ Settings can be customized via `~/.gemini/antigravity-cli/agy-smart.config.json`
 
 | Option | Env Variable | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `threshold` | `AGY_SMART_THRESHOLD` | `0.5` | Minimum Noul probability required to load a skill (0.0 to 1.0) |
+| `threshold` | `AGY_SMART_THRESHOLD` | `0.5` | Minimum Noul probability required to load a skill (0.05 to 0.95) |
 | `timeoutMs` | `AGY_SMART_TIMEOUT_MS` | `2000` | Maximum wait time for Jev API before falling back to default |
 | `maxSkills` | `AGY_SMART_MAX_SKILLS` | `5` | Hard cap on the maximum number of skills loaded per prompt |
 | `verbose` | `AGY_SMART_VERBOSE` | `false` | Enable detailed probability bar visualization |
-| `skillWeights` | — | `{}` | Per-skill sensitivity multipliers (e.g. `{"docker-expert": 1.3}`) |
-| `port` | `AGY_DASHBOARD_PORT` | `3737` | Local HTTP port for the web dashboard |
+| `skillWeights` | — | `{}` | Per-skill sensitivity multipliers (`0.1` to `2.0`, e.g. `{"docker-expert": 1.3}`) |
+| `compressThreshold` | `AGY_SMART_COMPRESS_THRESHOLD` | `200` | Minimum prompt length (chars) before auto-pruning triggers |
+| `autoCompress` | `AGY_SMART_AUTO_COMPRESS` | `true` | Enable automatic prompt compression in CLI and IDE hook |
+| `port` | `AGY_DASHBOARD_PORT` | `3737` | Local HTTP port for the web dashboard (binds to `127.0.0.1`) |
+| — | `AGY_SMART_HOME` | `~/.gemini/antigravity-cli` | Override directory for `telemetry.json` and `agy-smart.config.json` (used by tests) |
 
 ---
 
@@ -162,11 +170,19 @@ Settings can be customized via `~/.gemini/antigravity-cli/agy-smart.config.json`
 Run the built-in test suites:
 
 ```bash
-# Run CLI & Router unit tests
+# Run CLI & Router unit tests (isolated via AGY_SMART_HOME)
 npm test
 
 # Run Web Dashboard API tests
 node test-dashboard.mjs
+
+# Run E2E & adversarial verification suites
+node test-e2e.mjs
+node test-e2e-compress.mjs
+node test-adversarial.mjs
+node test-adversarial-stress.mjs
+node test-challenger2-adversarial.mjs
+node test-empirical-stress.mjs
 ```
 
 ---

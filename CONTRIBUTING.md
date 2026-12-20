@@ -56,12 +56,24 @@ TYPESAFE_API_KEY=your_typesafe_api_key_here
 Before submitting any changes, all assertion suites must pass:
 
 ```bash
-# Run CLI & Router unit tests
+# Run CLI & Router unit tests (isolated via AGY_SMART_HOME)
 npm test
 
 # Run Web Dashboard API tests
 node test-dashboard.mjs
+
+# Run E2E & adversarial verification suites
+node test-e2e.mjs
+node test-e2e-compress.mjs
+node test-adversarial.mjs
+node test-adversarial-stress.mjs
+node test-challenger2-adversarial.mjs
+node test-empirical-stress.mjs
 ```
+
+### Data Isolation
+- Tests set `AGY_SMART_HOME` to a temporary directory so they never read or mutate `~/.gemini/antigravity-cli/telemetry.json` or `agy-smart.config.json`.
+- Always verify new tests keep the real config/telemetry untouched.
 
 ### Writing New Tests
 - Keep tests lightweight using `node:assert/strict`.

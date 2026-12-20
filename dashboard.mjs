@@ -4,14 +4,11 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import * as os from "node:os";
 import { exec } from "node:child_process";
-import { scanSkills, queryJevRouter, inferEffortLevel, loadConfig, saveConfig, loadEnv, calibrateSkills } from "./index.mjs";
+import { scanSkills, queryJevRouter, inferEffortLevel, loadConfig, saveConfig, loadEnv, calibrateSkills, prunePromptTokens, compressContext, estimateTokens, computeSavings, atomicWriteJson, getTelemetryPath, getAgySmartHome } from "./index.mjs";
 
 loadEnv();
 
 const PORT = Number(process.env.AGY_DASHBOARD_PORT) || 3737;
-const TELEMETRY_PATH = path.join(
-  os.homedir(), ".gemini", "antigravity-cli", "telemetry.json"
-);
 
 let activeServerBroadcaster = null;
 
@@ -21,64 +18,66 @@ export function broadcastSSE(eventName, payload) {
   }
 }
 
-// ponytail: seed initial telemetry if none exists so meters show meaningful data right away
-function getTelemetry(customPath = null) {
-  const targetPath = customPath || TELEMETRY_PATH;
+// ponytail: cache scanSkills() with 3000ms TTL to prevent blocking event loop during concurrent SSE bursts
+let cachedSkills = null;
+let lastSkillsScanTime = 0;
+export const SKILLS_CACHE_TTL_MS = 3000;
+
+export function getSkillsCached(force = false) {
+  const now = Date.now();
+  if (force || !cachedSkills || (now - lastSkillsScanTime > SKILLS_CACHE_TTL_MS)) {
+    cachedSkills = scanSkills();
+    lastSkillsScanTime = now;
+  }
+  return cachedSkills;
+}
+
+export function clearSkillsCache() {
+  cachedSkills = null;
+  lastSkillsScanTime = 0;
+}
+
+// ponytail: never seed fake rows; drop legacy seed-* rows on load; never overwrite corrupt JSON with []
+function readTelemetryRaw(customPath = null) {
+  const targetPath = customPath || getTelemetryPath();
   if (!fs.existsSync(targetPath)) {
-    const seed = [
-      {
-        id: "seed-1",
-        timestamp: Date.now() - 1000 * 60 * 18,
-        prompt: "optimize my postgresql query with joins",
-        matchedSkills: ["postgresql-optimization", "performance-profiling", "sql-pro"],
-        latencyMs: 778,
-        totalSkills: 54,
-        tokensSaved: 3060,
-        status: "success"
-      },
-      {
-        id: "seed-2",
-        timestamp: Date.now() - 1000 * 60 * 12,
-        prompt: "Build a responsive React landing page with Tailwind CSS",
-        matchedSkills: ["landing-page-generator", "react-nextjs-development", "react-best-practices"],
-        latencyMs: 793,
-        totalSkills: 54,
-        tokensSaved: 3060,
-        status: "success"
-      },
-      {
-        id: "seed-3",
-        timestamp: Date.now() - 1000 * 60 * 5,
-        prompt: "hello how are you",
-        matchedSkills: [],
-        latencyMs: 714,
-        totalSkills: 54,
-        tokensSaved: 3240,
-        status: "general_mode"
-      }
-    ];
-    fs.mkdirSync(path.dirname(targetPath), { recursive: true });
-    fs.writeFileSync(targetPath, JSON.stringify(seed, null, 2), "utf8");
-    return seed;
+    return { entries: [], corrupt: false, targetPath };
   }
   try {
-    return JSON.parse(fs.readFileSync(targetPath, "utf8"));
+    const parsed = JSON.parse(fs.readFileSync(targetPath, "utf8"));
+    if (!Array.isArray(parsed)) {
+      throw new Error("Telemetry root is not an array");
+    }
+    return {
+      entries: parsed.filter((e) => e && typeof e === "object" && !(typeof e.id === "string" && e.id.startsWith("seed-"))),
+      corrupt: false,
+      targetPath,
+    };
   } catch {
-    return [];
+    const backupPath = `${targetPath}.corrupt-${Date.now()}.json`;
+    try { fs.copyFileSync(targetPath, backupPath); } catch { /* ignore */ }
+    return { entries: [], corrupt: true, targetPath };
   }
+}
+
+function getTelemetry(customPath = null) {
+  return readTelemetryRaw(customPath).entries;
 }
 
 export function saveTelemetry(entry, customPath = null) {
-  const targetPath = customPath || TELEMETRY_PATH;
-  const list = getTelemetry(targetPath);
-  list.unshift(entry);
-  if (list.length > 500) list.length = 500;
-  fs.mkdirSync(path.dirname(targetPath), { recursive: true });
-  fs.writeFileSync(targetPath, JSON.stringify(list, null, 2), "utf8");
+  const { entries, corrupt, targetPath } = readTelemetryRaw(customPath);
+  if (corrupt) {
+    // Refuse to overwrite a corrupted file so history is never silently replaced with a single row
+    return false;
+  }
+  entries.unshift(entry);
+  if (entries.length > 500) entries.length = 500;
+  atomicWriteJson(targetPath, entries);
+  return true;
 }
 
 export const MODEL_PRICING_CATALOG = {
-  "gemini-3-8-flash": { id: "gemini-3-8-flash", name: "Gemini 3.8 Flash", provider: "Google", inputPerM: 0.15, outputPerM: 0.60 },
+  "gemini-3-8-flash": { id: "gemini-3-8-flash", name: "Gemini 3.8 Flash (current)", provider: "Google", inputPerM: 0.15, outputPerM: 0.60 },
   "gemini-3-7-flash": { id: "gemini-3-7-flash", name: "Gemini 3.7 Flash", provider: "Google", inputPerM: 0.15, outputPerM: 0.60 },
   "gemini-3-6-flash": { id: "gemini-3-6-flash", name: "Gemini 3.6 Flash", provider: "Google", inputPerM: 0.10, outputPerM: 0.40 },
   "gemini-3-1-pro":   { id: "gemini-3-1-pro", name: "Gemini 3.1 Pro", provider: "Google", inputPerM: 1.25, outputPerM: 5.00 },
@@ -88,11 +87,15 @@ export const MODEL_PRICING_CATALOG = {
 };
 
 export function resolveModelPricing(modelName = "") {
-  const norm = (modelName || "").toLowerCase().trim();
+  const rawName = (modelName || "").trim();
+  const norm = rawName.toLowerCase();
+  if (!norm || norm === "unknown") {
+    return { id: "unknown", name: "Unknown model", provider: "Unknown", inputPerM: 0, outputPerM: 0, isUnknown: true };
+  }
   if (MODEL_PRICING_CATALOG[norm]) return { ...MODEL_PRICING_CATALOG[norm] };
 
   // Fuzzy match exact agy model keywords
-  let matchedId = "gemini-3-8-flash";
+  let matchedId = null;
   if (norm.includes("opus")) matchedId = "claude-opus-4-6";
   else if (norm.includes("sonnet") || norm.includes("claude")) matchedId = "claude-sonnet-4-6";
   else if (norm.includes("oss") || norm.includes("120b") || norm.includes("gpt")) matchedId = "gpt-oss-120b";
@@ -103,14 +106,12 @@ export function resolveModelPricing(modelName = "") {
     matchedId = "gemini-3-8-flash";
   }
 
-  const base = MODEL_PRICING_CATALOG[matchedId];
-  // Preserve human-readable model name if provided (e.g. "Gemini 3.8 Flash (High)")
-  const rawClean = (modelName || "").trim();
-  const displayName = (rawClean && rawClean.length > 3 && !rawClean.startsWith("cli-") && rawClean !== matchedId)
-    ? rawClean
-    : base.name;
+  if (matchedId) return { ...MODEL_PRICING_CATALOG[matchedId] };
 
-  return { ...base, name: displayName };
+  // Preserve unknown real model names (e.g. Gemini Neon, Gemini Helium, Carbon, Hydrogen, Orchestrator)
+  const fallbackId = /neon|carbon|orchestrator/.test(norm) ? "gemini-3-1-pro" : "gemini-3-8-flash";
+  const base = MODEL_PRICING_CATALOG[fallbackId];
+  return { ...base, name: rawName };
 }
 
 // ponytail: robustly extract chosen model name from <USER_SETTINGS_CHANGE> across all depths, whitespace & formats
@@ -183,111 +184,133 @@ function sanitizeModelCandidate(raw) {
   return candidate || null;
 }
 
-// ponytail: detect active model in real-time directly from latest Antigravity IDE transcripts and settings.json across all depths
+// ponytail: detect active model in real-time directly from latest Antigravity IDE transcripts across all depths
 export function detectActiveModelRealtime(customBrainDir = null) {
-  let settingsModel = null;
-  let settingsMtime = 0;
-  for (const p of [
-    path.join(os.homedir(), ".gemini", "antigravity-cli", "settings.json"),
-    path.join(os.homedir(), ".gemini", "settings.json"),
-    path.join(os.homedir(), ".gemini", "antigravity", "settings.json"),
-    path.join(os.homedir(), ".gemini", "antigravity-ide", "settings.json"),
-  ]) {
-    if (fs.existsSync(p)) {
-      try {
-        const stat = fs.statSync(p);
-        const json = JSON.parse(fs.readFileSync(p, "utf8"));
-        if (json.model && typeof json.model === "string" && json.model.toLowerCase() !== "none") {
-          if (stat.mtimeMs > settingsMtime) {
-            settingsModel = json.model.trim();
-            settingsMtime = stat.mtimeMs;
-          }
-        }
-      } catch { /* ignore */ }
-    }
-  }
-
-  let transcriptModel = null;
-  let transcriptMtime = 0;
   const brainDir = customBrainDir || path.join(os.homedir(), ".gemini", "antigravity-cli", "brain");
-  if (fs.existsSync(brainDir)) {
-    try {
-      const candidateFiles = [];
-      if (fs.statSync(brainDir).isFile()) {
-        candidateFiles.push(brainDir);
-      } else {
-        const direct = path.join(brainDir, "transcript.jsonl");
-        if (fs.existsSync(direct)) candidateFiles.push(direct);
+  if (!fs.existsSync(brainDir)) return null;
+  try {
+    const candidateFiles = [];
+    if (fs.statSync(brainDir).isFile()) {
+      candidateFiles.push(brainDir);
+    } else {
+      const direct = path.join(brainDir, "transcript.jsonl");
+      if (fs.existsSync(direct)) candidateFiles.push(direct);
 
-        const entries = fs.readdirSync(brainDir, { withFileTypes: true });
-        for (const d of entries) {
-          if (d.isDirectory()) {
-            const standardPath = path.join(brainDir, d.name, ".system_generated", "logs", "transcript.jsonl");
-            if (fs.existsSync(standardPath)) {
-              candidateFiles.push(standardPath);
-            } else {
-              const fullPath = path.join(brainDir, d.name, ".system_generated", "logs", "transcript_full.jsonl");
-              if (fs.existsSync(fullPath)) candidateFiles.push(fullPath);
-            }
-            const simplePath = path.join(brainDir, d.name, "transcript.jsonl");
-            if (fs.existsSync(simplePath)) candidateFiles.push(simplePath);
+      const entries = fs.readdirSync(brainDir, { withFileTypes: true });
+      for (const d of entries) {
+        if (d.isDirectory()) {
+          const standardPath = path.join(brainDir, d.name, ".system_generated", "logs", "transcript.jsonl");
+          if (fs.existsSync(standardPath)) {
+            candidateFiles.push(standardPath);
+          } else {
+            const fullPath = path.join(brainDir, d.name, ".system_generated", "logs", "transcript_full.jsonl");
+            if (fs.existsSync(fullPath)) candidateFiles.push(fullPath);
           }
+          const simplePath = path.join(brainDir, d.name, "transcript.jsonl");
+          if (fs.existsSync(simplePath)) candidateFiles.push(simplePath);
         }
       }
+    }
 
-      const uniqueFiles = [...new Set(candidateFiles)];
-      const convs = [];
-      for (const f of uniqueFiles) {
-        try {
-          const stat = fs.statSync(f);
-          convs.push({ file: f, mtime: stat.mtimeMs });
-        } catch { /* skip missing file */ }
-      }
-      convs.sort((a, b) => b.mtime - a.mtime);
+    const uniqueFiles = [...new Set(candidateFiles)];
+    const convs = [];
+    for (const f of uniqueFiles) {
+      try {
+        const stat = fs.statSync(f);
+        convs.push({ file: f, mtime: stat.mtimeMs });
+      } catch { /* skip missing file */ }
+    }
+    convs.sort((a, b) => b.mtime - a.mtime);
 
-      for (const c of convs.slice(0, 10)) {
-        try {
-          const lines = fs.readFileSync(c.file, "utf8").trim().split("\n");
-          for (let i = lines.length - 1; i >= 0; i--) {
-            const line = lines[i];
-            if (!line.trim()) continue;
-            if (!/model\s*selection/i.test(line)) continue;
-            let step;
-            try { step = JSON.parse(line); } catch { step = null; }
-            if (step?.source === "MODEL") continue;
-            const content = (step && typeof step.content === "string") ? step.content : line;
-            const model = extractModelFromSettings(content);
-            if (model) {
-              transcriptModel = model;
-              transcriptMtime = c.mtime;
-              break;
-            }
-          }
-          if (transcriptModel) break;
-        } catch { /* skip unparseable line */ }
-      }
-    } catch { /* ignore */ }
-  }
+    for (const c of convs.slice(0, 10)) {
+      try {
+        const lines = fs.readFileSync(c.file, "utf8").trim().split("\n");
+        for (let i = lines.length - 1; i >= 0; i--) {
+          const line = lines[i];
+          if (!line.trim()) continue;
+          if (!/model\s*selection/i.test(line)) continue;
+          let step;
+          try { step = JSON.parse(line); } catch { step = null; }
+          if (step?.source === "MODEL") continue;
+          const content = (step && typeof step.content === "string") ? step.content : line;
+          const model = extractModelFromSettings(content);
+          if (model) return model;
+        }
+      } catch { /* skip unparseable line */ }
+    }
+  } catch { /* ignore */ }
+  return null;
+}
 
-  // Prioritize whichever was modified more recently
-  if (transcriptModel && settingsModel) {
-    return transcriptMtime >= settingsMtime ? transcriptModel : settingsModel;
-  }
-  return transcriptModel || settingsModel || null;
+export function normalizeEntry(l, defaultTotalSkills = 54) {
+  const isError = l.status === "error" || Boolean(l.error);
+  const modelKey = l.model || "unknown";
+  const pricing = resolveModelPricing(modelKey);
+  const compSaved = isError ? 0 : (Number(l.compressionTokensSaved) || 0);
+  const rawSkillSaved = l.skillTokensSaved !== undefined
+    ? Number(l.skillTokensSaved)
+    : (l.tokensSaved !== undefined ? Math.max(0, Number(l.tokensSaved) - compSaved) : 0);
+  const skillSaved = isError ? 0 : rawSkillSaved;
+  const combinedTokens = skillSaved + compSaved;
+  const rawTokens = l.rawTokens ?? (l.prompt ? Math.max(1, Math.ceil(l.prompt.length / 4)) : 0);
+  const compressedTokens = l.compressedTokens ?? Math.max(0, rawTokens - compSaved);
+  const ratio = isError ? 0 : (l.compressionRatio !== undefined
+    ? (Number(l.compressionRatio) <= 1 ? Math.round(Number(l.compressionRatio) * 100) : Math.round(Number(l.compressionRatio)))
+    : (rawTokens > 0 && compSaved > 0 ? Math.round((compSaved / rawTokens) * 100) : 0));
+  const skillCost = (skillSaved / 1_000_000) * pricing.inputPerM;
+  const compCost = (compSaved / 1_000_000) * pricing.inputPerM;
+  const combinedCost = skillCost + compCost;
+  const totalSkillsForRow = (typeof l.totalSkills === "number" && l.totalSkills > 0) ? l.totalSkills : defaultTotalSkills;
+  const matchedCount = Array.isArray(l.matchedSkills) ? l.matchedSkills.length : 0;
+
+  return {
+    ...l,
+    legacy: (l.schemaVersion ?? 1) < 2,
+    isError,
+    model: modelKey,
+    modelName: pricing.name,
+    modelRate: pricing.inputPerM,
+    pricing,
+    totalSkills: totalSkillsForRow,
+    matchedSkillsCount: matchedCount,
+    skillTokensSaved: skillSaved,
+    tokensSaved: combinedTokens,
+    combinedTokensSaved: combinedTokens,
+    costSavedUsd: combinedCost.toFixed(4),
+    skillCostSavedUsd: skillCost.toFixed(4),
+    rawTokens,
+    compressedTokens,
+    compressionTokensSaved: compSaved,
+    compressionRatio: ratio,
+    compressionLatencyMs: l.compressionLatencyMs || 0,
+    compressionCostSavedUsd: compCost.toFixed(4),
+    combinedCostSavedUsd: combinedCost.toFixed(4),
+    status: isError ? "error" : (matchedCount > 0 ? "specialized" : "general_mode"),
+  };
 }
 
 function calculateMetrics(logs, totalSkills = 54, customBrainDir = null) {
   const total = logs.length;
+  const liveModel = detectActiveModelRealtime(customBrainDir);
   if (total === 0) {
     return {
       totalRequests: 0,
+      errorCount: 0,
       avgLatencyMs: 0,
       totalTokensSaved: 0,
+      totalSkillTokensSaved: 0,
+      totalCompressionTokensSaved: 0,
+      combinedTokensSaved: 0,
       avgTokenSavingsPct: 0,
+      avgCompressionRatio: 0,
+      avgCompressionLatencyMs: 0,
       estimatedCostSavedUsd: "0.0000",
+      skillCostSavedUsd: "0.0000",
+      compressionCostSavedUsd: "0.0000",
+      combinedCostSavedUsd: "0.0000",
       generalModeCount: 0,
       specializedCount: 0,
-      discoveredActiveModel: resolveModelPricing("gemini-3-8-flash"),
+      discoveredActiveModel: resolveModelPricing(liveModel || "unknown"),
       modelStats: {},
       recentLogs: [],
       trendLogs: [],
@@ -295,11 +318,10 @@ function calculateMetrics(logs, totalSkills = 54, customBrainDir = null) {
     };
   }
 
-  const liveModel = detectActiveModelRealtime(customBrainDir);
-  let lastModel = liveModel || "gemini-3-8-flash";
+  let lastModel = liveModel || "unknown";
   if (!liveModel) {
     for (const log of logs) {
-      if (log.model) {
+      if (log.model && log.model !== "unknown") {
         lastModel = log.model;
         break;
       }
@@ -307,80 +329,117 @@ function calculateMetrics(logs, totalSkills = 54, customBrainDir = null) {
   }
   const discoveredActiveModel = resolveModelPricing(lastModel);
 
+  const normalized = logs.map((l) => normalizeEntry(l, totalSkills));
+
   let totalLatency = 0;
-  let totalSaved = 0;
+  let latencyCount = 0;
+  let totalSkillSaved = 0;
   let generalCount = 0;
-  let totalCostSaved = 0;
+  let specializedCount = 0;
+  let errorCount = 0;
+  let totalSkillCostSaved = 0;
+  let totalCompTokensSaved = 0;
+  let totalCompCostSaved = 0;
+  let totalCompLatency = 0;
+  let compLogsCount = 0;
+  let sumCompRatio = 0;
+  let sumSavedPct = 0;
+  let savedPctCount = 0;
   const skillCount = {};
   const modelCount = {};
 
-  for (const log of logs) {
-    totalLatency += log.latencyMs || 0;
-    const tokens = log.tokensSaved || 0;
-    totalSaved += tokens;
+  for (const row of normalized) {
+    modelCount[row.modelName] = (modelCount[row.modelName] || 0) + 1;
 
-    // Resolve real model pricing for this request
-    const pricing = resolveModelPricing(log.model || "gemini-3-8-flash");
-    const rowCost = (tokens / 1_000_000) * pricing.inputPerM;
-    totalCostSaved += rowCost;
+    if (row.isError) {
+      errorCount++;
+      continue;
+    }
 
-    modelCount[pricing.name] = (modelCount[pricing.name] || 0) + 1;
+    totalLatency += row.latencyMs || 0;
+    latencyCount++;
 
-    if (!log.matchedSkills || log.matchedSkills.length === 0) {
+    totalSkillSaved += row.skillTokensSaved;
+    totalCompTokensSaved += row.compressionTokensSaved;
+    totalSkillCostSaved += (row.skillTokensSaved / 1_000_000) * row.modelRate;
+    totalCompCostSaved += (row.compressionTokensSaved / 1_000_000) * row.modelRate;
+
+    if (row.compressionLatencyMs) {
+      totalCompLatency += row.compressionLatencyMs;
+    }
+    if (row.compressionRatio > 0) {
+      sumCompRatio += row.compressionRatio;
+      compLogsCount++;
+    }
+
+    if (row.totalSkills > 0) {
+      sumSavedPct += ((row.totalSkills - row.matchedSkillsCount) / row.totalSkills) * 100;
+      savedPctCount++;
+    }
+
+    if (row.matchedSkillsCount === 0) {
       generalCount++;
     } else {
-      for (const s of log.matchedSkills) {
+      specializedCount++;
+      for (const s of row.matchedSkills) {
         skillCount[s] = (skillCount[s] || 0) + 1;
       }
     }
   }
 
-  const avgLatency = Math.round(totalLatency / total);
-  const avgSavedPct = totalSkills > 0 
-    ? Math.round(((totalSkills - (logs.reduce((acc, l) => acc + (l.matchedSkills?.length || 0), 0) / total)) / totalSkills) * 100)
-    : 0;
+  const avgLatency = latencyCount > 0 ? Math.round(totalLatency / latencyCount) : 0;
+  const avgSavedPct = savedPctCount > 0 ? Math.round(sumSavedPct / savedPctCount) : 0;
+  const avgCompRatio = compLogsCount > 0 ? Math.round(sumCompRatio / compLogsCount) : 0;
+  const avgCompLatency = compLogsCount > 0 ? Math.round(totalCompLatency / compLogsCount) : 0;
+
+  const totalTokensSaved = totalSkillSaved + totalCompTokensSaved;
+  const totalCostSavedUsd = (totalSkillCostSaved + totalCompCostSaved).toFixed(4);
 
   return {
     totalRequests: total,
+    errorCount,
     avgLatencyMs: avgLatency,
-    totalTokensSaved: totalSaved,
+    totalTokensSaved,
+    totalSkillTokensSaved: totalSkillSaved,
+    totalCompressionTokensSaved: totalCompTokensSaved,
+    combinedTokensSaved: totalTokensSaved,
     avgTokenSavingsPct: avgSavedPct,
-    estimatedCostSavedUsd: totalCostSaved.toFixed(4),
+    avgCompressionRatio: avgCompRatio,
+    avgCompressionLatencyMs: avgCompLatency,
+    estimatedCostSavedUsd: totalCostSavedUsd,
+    skillCostSavedUsd: totalSkillCostSaved.toFixed(4),
+    compressionCostSavedUsd: totalCompCostSaved.toFixed(4),
+    combinedCostSavedUsd: totalCostSavedUsd,
     generalModeCount: generalCount,
-    specializedCount: total - generalCount,
+    specializedCount,
     discoveredActiveModel,
     modelStats: modelCount,
-    recentLogs: logs.slice(0, 30).map((l) => {
-      const pricing = resolveModelPricing(l.model || "gemini-3-8-flash");
-      const cost = ((l.tokensSaved || 0) / 1_000_000) * pricing.inputPerM;
-      return {
-        ...l,
-        model: l.model || "gemini-3-8-flash",
-        modelName: pricing.name,
-        modelRate: pricing.inputPerM,
-        costSavedUsd: cost.toFixed(4)
-      };
-    }),
-    trendLogs: logs.slice(0, 20).reverse().map((l, idx) => ({
+    recentLogs: normalized.slice(0, 30),
+    trendLogs: normalized.slice(0, 20).reverse().map((row, idx) => ({
       idx: idx + 1,
-      id: l.id,
-      prompt: l.prompt,
-      model: l.model || "gemini-3-8-flash",
-      latencyMs: l.latencyMs || 0,
-      tokensSaved: l.tokensSaved || 0,
-      matchedSkillsCount: l.matchedSkills?.length || 0,
-      matchedSkills: l.matchedSkills || [],
-      status: l.status || (l.matchedSkills?.length > 0 ? "specialized" : "general_mode"),
-      timestamp: l.timestamp
+      id: row.id,
+      prompt: row.prompt,
+      model: row.model,
+      latencyMs: row.latencyMs || 0,
+      tokensSaved: row.combinedTokensSaved,
+      compressionTokensSaved: row.compressionTokensSaved,
+      combinedTokensSaved: row.combinedTokensSaved,
+      matchedSkillsCount: row.matchedSkillsCount,
+      matchedSkills: row.matchedSkills || [],
+      status: row.status,
+      timestamp: row.timestamp
     })),
     skillStats: skillCount
   };
 }
 
 export function createDashboardServer(options = {}) {
-  const brainDir = options.brainDir || path.join(os.homedir(), ".gemini", "antigravity-cli", "brain");
-  const telemetryPath = options.telemetryPath || TELEMETRY_PATH;
+  const brainDir = options.brainDir || path.join(getAgySmartHome(), "brain");
+  const telemetryPath = options.telemetryPath || getTelemetryPath();
   const getLogs = () => getTelemetry(telemetryPath);
+
+  // Pre-warm skills cache so concurrent initial connections do not block event loop on disk reads
+  getSkillsCached();
 
   const sseClients = new Set();
   function localBroadcast(eventName, payload) {
@@ -435,7 +494,7 @@ export function createDashboardServer(options = {}) {
           teleDebounce = setTimeout(() => {
             if (!telemetryWatcher) return;
             const logs = getLogs();
-            const skills = scanSkills();
+            const skills = getSkillsCached();
             const metrics = calculateMetrics(logs, skills.length, brainDir);
             metrics.availableSkillsCount = skills.length;
             metrics.config = loadConfig();
@@ -456,28 +515,46 @@ export function createDashboardServer(options = {}) {
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, `http://${req.headers.host}`);
 
-    // CORS headers
-    res.setHeader("Access-Control-Allow-Origin", "*");
+    // Localhost-only Origin guard for state-changing POST requests
+    const origin = req.headers.origin;
+    const isAllowedOrigin = !origin || /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(origin);
+    if (origin && isAllowedOrigin) {
+      res.setHeader("Access-Control-Allow-Origin", origin);
+      res.setHeader("Vary", "Origin");
+    }
     res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
     res.setHeader("Access-Control-Allow-Headers", "Content-Type");
 
     if (req.method === "OPTIONS") {
+      if (!isAllowedOrigin) {
+        res.writeHead(403, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "Forbidden origin" }));
+        return;
+      }
       res.writeHead(204);
       res.end();
       return;
     }
 
+    if (req.method === "POST" && !isAllowedOrigin) {
+      res.writeHead(403, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "Forbidden cross-origin POST" }));
+      return;
+    }
+
     if (url.pathname === "/api/events" && req.method === "GET") {
-      res.writeHead(200, {
+      const eventHeaders = {
         "Content-Type": "text/event-stream; charset=utf-8",
         "Cache-Control": "no-cache, no-transform",
         "Connection": "keep-alive",
-        "Access-Control-Allow-Origin": "*",
         "X-Accel-Buffering": "no"
-      });
+      };
+      if (origin && isAllowedOrigin) eventHeaders["Access-Control-Allow-Origin"] = origin;
+      res.writeHead(200, eventHeaders);
       if (res.flushHeaders) res.flushHeaders();
       if (req.socket) {
         req.socket.setKeepAlive(true);
+        req.socket.setNoDelay(true);
         req.socket.setTimeout(0);
       }
 
@@ -492,7 +569,7 @@ export function createDashboardServer(options = {}) {
 
       // Initial state handshake
       const logs = getLogs();
-      const skills = scanSkills();
+      const skills = getSkillsCached();
       const metrics = calculateMetrics(logs, skills.length, brainDir);
       metrics.availableSkillsCount = skills.length;
       metrics.config = loadConfig();
@@ -500,8 +577,7 @@ export function createDashboardServer(options = {}) {
       metrics.skills = skills.map((s) => ({ ...s, hits: metrics.skillStats[s.name] || 0 }));
       metrics.calibration = calibrateSkills(logs, metrics.config.skillWeights, { threshold: metrics.config.threshold });
 
-      const liveModel = detectActiveModelRealtime(brainDir) || lastDiscoveredModel;
-      const pricing = resolveModelPricing(liveModel);
+      const pricing = metrics.discoveredActiveModel || resolveModelPricing(lastDiscoveredModel);
 
       const initPayload = {
         type: "init",
@@ -616,7 +692,7 @@ export function createDashboardServer(options = {}) {
     }
 
     if (url.pathname === "/api/metrics") {
-      const skills = scanSkills();
+      const skills = getSkillsCached();
       const logs = getLogs();
       const metrics = calculateMetrics(logs, skills.length, brainDir);
       metrics.availableSkillsCount = skills.length;
@@ -654,7 +730,7 @@ export function createDashboardServer(options = {}) {
     }
 
     if (url.pathname === "/api/skills") {
-      const skills = scanSkills();
+      const skills = getSkillsCached();
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify(skills));
       return;
@@ -672,7 +748,7 @@ export function createDashboardServer(options = {}) {
       req.on("data", (chunk) => (body += chunk));
       req.on("end", async () => {
         try {
-          const { prompt, prevContext, model } = JSON.parse(body || "{}");
+          const { prompt, prevContext, model, compress } = JSON.parse(body || "{}");
           if (!prompt || !prompt.trim()) {
             res.writeHead(400, { "Content-Type": "application/json" });
             res.end(JSON.stringify({ error: "Prompt is required" }));
@@ -682,16 +758,48 @@ export function createDashboardServer(options = {}) {
           const pickedModel = model || "gemini-3-8-flash";
           const pricing = resolveModelPricing(pickedModel);
 
-          const skills = scanSkills();
-          const cfg = loadConfig();
-          const [result, effortResult] = await Promise.all([
-            queryJevRouter(prompt, skills, cfg, undefined, prevContext),
-            inferEffortLevel(prompt, { timeoutMs: cfg.timeoutMs, prevContext })
-          ]);
+          const shouldCompress = compress !== false && compress !== "false";
+          const compResult = shouldCompress
+            ? await prunePromptTokens(prompt)
+            : {
+                prompt,
+                prunedPrompt: prompt,
+                compressedPrompt: prompt,
+                rawTokens: estimateTokens(prompt),
+                compressedTokens: estimateTokens(prompt),
+                tokensSaved: 0,
+                compressionTokensSaved: 0,
+                compressionRatio: 0,
+                latencyMs: 0
+              };
 
-          const tokensSaved = (skills.length - result.matchedSkills.length) * 60;
-          const costSaved = ((tokensSaved / 1_000_000) * pricing.inputPerM).toFixed(4);
+          const rawTokens = compResult.rawTokens || estimateTokens(prompt);
+          const compressedTokens = compResult.compressedTokens ?? rawTokens;
+          const compressionTokensSaved = compResult.compressionTokensSaved ?? compResult.tokensSaved ?? Math.max(0, rawTokens - compressedTokens);
+          const compressionRatio = compResult.compressionRatio || 0;
+          const compressionLatencyMs = compResult.latencyMs || 0;
+          const compressedPrompt = compResult.compressedPrompt || compResult.prompt || prompt;
+
+          const skills = getSkillsCached();
+          const cfg = loadConfig();
+          const testTimeout = Math.max(cfg.timeoutMs || 2000, 4000);
+          let [result, effortResult] = await Promise.all([
+            queryJevRouter(compressedPrompt, skills, { ...cfg, timeoutMs: testTimeout }, undefined, prevContext),
+            inferEffortLevel(compressedPrompt, { timeoutMs: testTimeout, prevContext })
+          ]);
+          if ((!result.matchedSkills || result.matchedSkills.length === 0) && result.error) {
+            result = await queryJevRouter(compressedPrompt, skills, { ...cfg, timeoutMs: 5000 }, undefined, prevContext);
+          }
+
+          const skillTokensSaved = computeSavings(skills, result);
+          const costSaved = ((skillTokensSaved / 1_000_000) * pricing.inputPerM).toFixed(4);
+          const compSavedActual = result.error ? 0 : compressionTokensSaved;
+          const compressionCostSavedUsd = ((compSavedActual / 1_000_000) * pricing.inputPerM).toFixed(4);
+          const combinedTokensSaved = skillTokensSaved + compSavedActual;
+          const combinedCostSavedUsd = ((combinedTokensSaved / 1_000_000) * pricing.inputPerM).toFixed(4);
+
           const entry = {
+            schemaVersion: 2,
             id: `run-${Date.now()}`,
             timestamp: Date.now(),
             prompt: prompt.trim(),
@@ -702,10 +810,23 @@ export function createDashboardServer(options = {}) {
             matchedSkills: result.matchedSkills,
             latencyMs: result.latencyMs,
             totalSkills: skills.length,
-            tokensSaved,
-            costSavedUsd: costSaved,
+            skillTokensSaved,
+            tokensSaved: combinedTokensSaved,
+            costSavedUsd: combinedCostSavedUsd,
+            skillCostSavedUsd: costSaved,
+            rawTokens,
+            compressedTokens,
+            compressionTokensSaved: compSavedActual,
+            compressionRatio: result.error ? 0 : compressionRatio,
+            compressionLatencyMs,
+            compressionCostSavedUsd,
+            combinedTokensSaved,
+            combinedCostSavedUsd,
+            compressedPrompt,
+            compressionApplied: compSavedActual > 0,
             status: result.error ? "error" : (result.matchedSkills.length > 0 ? "specialized" : "general_mode"),
             probabilities: result.probabilities,
+            rawProbabilities: result.rawProbabilities || {},
             error: result.error
           };
 
@@ -717,13 +838,24 @@ export function createDashboardServer(options = {}) {
             effort: effortResult.effort,
             effortScore: effortResult.score,
             effortConfidence: effortResult.confidence,
-            tokensSaved,
+            skillTokensSaved,
+            tokensSaved: combinedTokensSaved,
             totalSkills: skills.length,
             timestamp: entry.timestamp,
             model: pickedModel,
             modelName: pricing.name,
             modelRate: pricing.inputPerM,
-            costSavedUsd: costSaved
+            costSavedUsd: combinedCostSavedUsd,
+            skillCostSavedUsd: costSaved,
+            rawTokens,
+            compressedTokens,
+            compressionTokensSaved,
+            compressionRatio,
+            compressionLatencyMs,
+            compressionCostSavedUsd,
+            combinedTokensSaved,
+            combinedCostSavedUsd,
+            compressedPrompt
           }));
         } catch (err) {
           res.writeHead(500, { "Content-Type": "application/json" });
@@ -783,42 +915,366 @@ export function createDashboardServer(options = {}) {
 
 function renderDashboardHtml() {
   return `<!DOCTYPE html>
-<html lang="en" data-bs-theme="dark">
+<html lang="en" data-bs-theme="light">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Antigravity agy-smart Performance Meter</title>
   <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet">
   <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js"></script>
-  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600;700&family=Plus+Jakarta+Sans:wght@400;600;700;800&display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600;700&display=swap" rel="stylesheet">
   <style>
     :root {
-      --bg-base: #0d1117;
-      --card-bg: #161b22;
-      --card-border: #30363d;
-      --accent-cyan: #58a6ff;
-      --accent-green: #3fb950;
-      --accent-purple: #bc8cff;
-      --accent-orange: #d29922;
-      --accent-red: #f85149;
+      /* Flip7 Design System Tokens */
+      --primary: #2BA8A2;
+      --primary-light: #3CC4BD;
+      --primary-dark: #1E8C86;
+      --primary-bg: #E8F6F5;
+      --accent-gold: #FFD23F;
+      --accent-light: #FFE47A;
+      --accent-dark: #E6B800;
+      --coral: #EF6C4A;
+      --coral-light: #FF8A6A;
+      --coral-dark: #D45233;
+      --cream: #FFF8E7;
+      --cream-dark: #F5E6C4;
+      --sky-blue: #5DADE2;
+      --surface-base: #EFF8F7;
+      --surface-card: #FFFFFF;
+      --ink-dark: #173F3D;
+      --ink-muted: #527977;
+      --border-soft: rgba(43, 168, 162, 0.22);
+      --border-dark: #1E3A38;
+      --success: #27AE60;
+      --error: #E74C3C;
+
+      /* Colored Glow Elevation */
+      --shadow-sm: 0 2px 8px rgba(0, 0, 0, 0.08);
+      --shadow-md: 0 4px 16px rgba(0, 0, 0, 0.12);
+      --shadow-lg: 0 8px 32px rgba(0, 0, 0, 0.16);
+      --shadow-card: 0 4px 20px rgba(43, 168, 162, 0.12);
+      --shadow-coral-glow: 0 4px 20px rgba(239, 108, 74, 0.35);
+      --shadow-teal-glow: 0 4px 20px rgba(43, 168, 162, 0.30);
+      --shadow-accent-glow: 0 4px 20px rgba(255, 210, 63, 0.40);
+      --shadow-sky-glow: 0 4px 16px rgba(93, 173, 226, 0.30);
+      --shadow-focus: 0 0 0 4px rgba(43, 168, 162, 0.15);
+
+      /* Legacy token aliases */
+      --bg-base: var(--surface-base);
+      --card-bg: var(--surface-card);
+      --card-border: var(--border-soft);
+      --accent-cyan: var(--sky-blue);
+      --accent-green: var(--success);
+      --accent-purple: var(--primary);
+      --accent-orange: var(--accent-gold);
+      --accent-red: var(--coral);
     }
     body {
-      background-color: var(--bg-base);
-      font-family: 'Plus Jakarta Sans', sans-serif;
-      color: #c9d1d9;
+      background-color: var(--surface-base);
+      background-image:
+        radial-gradient(circle at 12% 10%, rgba(255, 210, 63, 0.14), transparent 34%),
+        radial-gradient(circle at 88% 8%, rgba(43, 168, 162, 0.14), transparent 38%),
+        radial-gradient(circle at 50% 96%, rgba(239, 108, 74, 0.10), transparent 36%);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      color: var(--ink-dark);
+      min-height: 100vh;
     }
     .mono { font-family: 'JetBrains Mono', monospace; }
+
+    /* Flip7 Logo (Fanned cards + tilted badge + folded ribbon) */
+    .flip7-header {
+      background: var(--surface-card);
+      border: 2px solid var(--border-dark);
+      border-radius: 20px;
+      box-shadow: var(--shadow-card);
+      padding: 16px 20px;
+    }
+    .flip7-logo {
+      position: relative;
+      display: inline-flex;
+      flex-direction: column;
+      align-items: center;
+      padding: 6px 14px 10px;
+      margin-right: 6px;
+      isolation: isolate;
+    }
+    .flip7-fan {
+      position: relative;
+      width: 112px;
+      height: 52px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .flip7-fan-card {
+      position: absolute;
+      width: 24px;
+      height: 36px;
+      border-radius: 5px;
+      border: 1.5px solid var(--border-dark);
+      bottom: 6px;
+      transform-origin: bottom center;
+      z-index: 0;
+      box-shadow: 0 2px 6px rgba(43, 168, 162, 0.18);
+    }
+    .flip7-fan-card:nth-child(1) { background: var(--coral); transform: rotate(-24deg) translateX(-14px); }
+    .flip7-fan-card:nth-child(2) { background: var(--sky-blue); transform: rotate(-12deg) translateX(-7px); }
+    .flip7-fan-card:nth-child(3) { background: var(--primary); transform: rotate(0deg); }
+    .flip7-fan-card:nth-child(4) { background: var(--accent-gold); transform: rotate(12deg) translateX(7px); }
+    .flip7-fan-card:nth-child(5) { background: var(--coral-light); transform: rotate(24deg) translateX(14px); }
+    .flip7-title-plate {
+      position: relative;
+      z-index: 2;
+      background: var(--cream);
+      border: 2.5px solid var(--border-dark);
+      border-radius: 8px;
+      padding: 2px 10px;
+      transform: rotate(-3deg) skewX(-6deg);
+      box-shadow: 3px 3px 0 var(--border-dark);
+      display: flex;
+      align-items: baseline;
+      gap: 2px;
+      line-height: 1;
+    }
+    .flip7-word-main {
+      font-weight: 800;
+      font-size: 1.05rem;
+      letter-spacing: 0.06em;
+      color: var(--primary-dark);
+      text-shadow: 1px 1px 0 #FFFFFF;
+    }
+    .flip7-word-accent {
+      font-weight: 800;
+      font-size: 1.35rem;
+      color: var(--accent-gold);
+      display: inline-block;
+      transform: rotate(5deg);
+      text-shadow:
+        -1.5px -1.5px 0 var(--border-dark),
+        1.5px -1.5px 0 var(--border-dark),
+        -1.5px 1.5px 0 var(--border-dark),
+        1.5px 1.5px 0 var(--border-dark),
+        2px 2px 0 var(--border-dark);
+    }
+    .flip7-ribbon {
+      position: relative;
+      z-index: 1;
+      margin-top: -4px;
+      background: var(--cream);
+      border: 2px solid var(--border-dark);
+      padding: 2px 10px;
+      font-size: 0.62rem;
+      font-weight: 800;
+      letter-spacing: 0.16em;
+      color: var(--primary-dark);
+      text-transform: uppercase;
+      box-shadow: 0 2px 8px rgba(43, 168, 162, 0.16);
+    }
+    .flip7-ribbon::before,
+    .flip7-ribbon::after {
+      content: "";
+      position: absolute;
+      top: 5px;
+      width: 10px;
+      height: 14px;
+      background: var(--cream-dark);
+      border: 2px solid var(--border-dark);
+      z-index: -1;
+    }
+    .flip7-ribbon::before { left: -7px; clip-path: polygon(0 0, 100% 0, 100% 100%, 0 100%, 35% 50%); }
+    .flip7-ribbon::after { right: -7px; clip-path: polygon(0 0, 100% 0, 65% 50%, 100% 100%, 0 100%); }
+
+    /* Cards with Flip7 left accent bar */
     .card {
-      background-color: var(--card-bg);
-      border: 1px solid var(--card-border);
-      border-radius: 12px;
-      box-shadow: 0 4px 20px rgba(0,0,0,0.25);
+      background-color: var(--surface-card);
+      border: 1.5px solid var(--border-soft);
+      border-left: 5px solid var(--primary-light);
+      border-radius: 16px;
+      box-shadow: var(--shadow-card);
+      color: var(--ink-dark);
+    }
+    .card.accent-gold {
+      border-left-color: var(--accent-gold);
+      background: linear-gradient(135deg, #FFFFFF 0%, #FFFDF2 100%);
+      box-shadow: var(--shadow-accent-glow);
+    }
+    .card.accent-coral {
+      border-left-color: var(--coral);
+      box-shadow: var(--shadow-coral-glow);
+    }
+    .card.accent-sky {
+      border-left-color: var(--sky-blue);
+      box-shadow: var(--shadow-sky-glow);
     }
     .card-header {
-      background-color: rgba(255,255,255,0.02);
-      border-bottom: 1px solid var(--card-border);
-      font-weight: 700;
+      background-color: var(--primary-bg);
+      border-bottom: 2px dashed rgba(43, 168, 162, 0.35);
+      border-radius: 11px 15px 0 0 !important;
+      font-weight: 800;
+      color: var(--primary-dark);
+      letter-spacing: 0.02em;
+      padding: 0.75rem 1.1rem;
     }
+
+    /* Pill Buttons & Bounce Micro-Interactions */
+    .btn {
+      border-radius: 999px !important;
+      font-weight: 700;
+      min-height: 36px;
+      transition: transform 0.18s cubic-bezier(0.34, 1.56, 0.64, 1), box-shadow 0.2s ease, background-color 0.2s ease;
+    }
+    .btn:active {
+      transform: scale(0.95);
+    }
+    .btn-primary,
+    .btn-flip7-gold {
+      position: relative;
+      overflow: hidden;
+      background: linear-gradient(180deg, var(--accent-light) 0%, var(--accent-gold) 100%) !important;
+      color: var(--border-dark) !important;
+      border: 2px solid var(--border-dark) !important;
+      box-shadow: var(--shadow-accent-glow) !important;
+    }
+    .btn-primary::before,
+    .btn-flip7-gold::before {
+      content: "";
+      position: absolute;
+      top: 0;
+      left: 0;
+      right: 0;
+      height: 45%;
+      background: linear-gradient(180deg, rgba(255,255,255,0.55) 0%, rgba(255,255,255,0) 100%);
+      pointer-events: none;
+    }
+    .btn-primary:hover,
+    .btn-flip7-gold:hover {
+      background: linear-gradient(180deg, var(--accent-gold) 0%, var(--accent-dark) 100%) !important;
+      transform: translateY(-1px);
+    }
+    .btn-outline-info {
+      color: var(--primary-dark) !important;
+      border: 1.5px solid var(--primary) !important;
+      background: var(--primary-bg) !important;
+      box-shadow: var(--shadow-teal-glow);
+    }
+    .btn-outline-info:hover {
+      background: var(--primary) !important;
+      color: #FFFFFF !important;
+    }
+    .btn-outline-primary {
+      color: #1B6CA8 !important;
+      border: 1.5px solid var(--sky-blue) !important;
+      background: rgba(93, 173, 226, 0.12) !important;
+      box-shadow: var(--shadow-sky-glow);
+    }
+    .btn-outline-primary:hover {
+      background: var(--sky-blue) !important;
+      color: #FFFFFF !important;
+    }
+    .btn-outline-warning {
+      color: var(--border-dark) !important;
+      border: 1.5px solid var(--accent-dark) !important;
+      background: rgba(255, 210, 63, 0.25) !important;
+      box-shadow: var(--shadow-accent-glow);
+    }
+    .btn-outline-warning:hover {
+      background: var(--accent-gold) !important;
+      color: var(--border-dark) !important;
+    }
+    .btn-outline-danger {
+      color: var(--coral-dark) !important;
+      border: 1.5px solid var(--coral) !important;
+      background: rgba(239, 108, 74, 0.10) !important;
+      box-shadow: var(--shadow-coral-glow);
+    }
+    .btn-outline-danger:hover {
+      background: var(--coral) !important;
+      color: #FFFFFF !important;
+    }
+    .btn-outline-secondary {
+      color: var(--primary-dark) !important;
+      border: 1.5px solid rgba(43, 168, 162, 0.4) !important;
+      background: var(--cream) !important;
+    }
+    .btn-outline-secondary:hover,
+    .btn-outline-secondary.active {
+      background: var(--primary) !important;
+      color: #FFFFFF !important;
+      border-color: var(--primary-dark) !important;
+      box-shadow: var(--shadow-teal-glow);
+    }
+
+    /* Cream Inputs & Selects */
+    .form-control,
+    .form-select,
+    .input-group-text {
+      background-color: var(--cream) !important;
+      color: var(--ink-dark) !important;
+      border: 1.5px solid rgba(43, 168, 162, 0.35) !important;
+      border-radius: 12px !important;
+    }
+    .input-group > .form-control:not(:first-child),
+    .input-group > .form-select:not(:first-child) {
+      border-top-left-radius: 0 !important;
+      border-bottom-left-radius: 0 !important;
+    }
+    .input-group > .input-group-text:first-child {
+      border-top-right-radius: 0 !important;
+      border-bottom-right-radius: 0 !important;
+      font-weight: 800;
+      color: var(--primary-dark) !important;
+      background-color: var(--primary-bg) !important;
+    }
+    .form-control:focus,
+    .form-select:focus {
+      box-shadow: var(--shadow-focus) !important;
+      border-color: var(--primary) !important;
+    }
+    .form-range::-webkit-slider-thumb {
+      background: var(--primary);
+      box-shadow: var(--shadow-teal-glow);
+    }
+
+    /* Flip7 light-theme utility remaps (preserves existing markup hooks) */
+    .text-light { color: var(--ink-dark) !important; }
+    .text-secondary { color: var(--ink-muted) !important; }
+    .text-info { color: var(--primary-dark) !important; }
+    .text-warning { color: #B8860B !important; }
+    .text-success { color: var(--success) !important; }
+    .bg-black,
+    .bg-dark {
+      background-color: var(--cream) !important;
+      color: var(--ink-dark) !important;
+    }
+    .border-secondary,
+    .border-secondary-subtle {
+      border-color: var(--border-soft) !important;
+    }
+    .modal-content {
+      background-color: var(--surface-card) !important;
+      border: 2px solid var(--border-dark) !important;
+      border-radius: 22px !important;
+      box-shadow: var(--shadow-lg), var(--shadow-teal-glow) !important;
+    }
+    .modal-header {
+      background: var(--primary-bg);
+      border-bottom: 2px dashed rgba(43, 168, 162, 0.35) !important;
+      border-radius: 20px 20px 0 0 !important;
+    }
+    .btn-close-white { filter: none !important; }
+    .table {
+      --bs-table-bg: var(--surface-card);
+      --bs-table-hover-bg: var(--primary-bg);
+      --bs-table-color: var(--ink-dark);
+      --bs-table-border-color: rgba(43, 168, 162, 0.16);
+    }
+    .table thead th {
+      background: var(--cream);
+      color: var(--primary-dark);
+      font-weight: 800;
+      border-bottom: 2px dashed rgba(43, 168, 162, 0.35);
+    }
+
     .meter-circle {
       position: relative;
       width: 170px;
@@ -838,31 +1294,37 @@ function renderDashboardHtml() {
       right: 0;
       text-align: center;
     }
+    .badge {
+      border-radius: 999px;
+      font-weight: 700;
+    }
     .badge-skill {
-      background-color: rgba(88, 166, 255, 0.15);
-      color: var(--accent-cyan);
-      border: 1px solid rgba(88, 166, 255, 0.3);
-      border-radius: 6px;
-      padding: 3px 8px;
-      font-size: 0.75rem;
+      background-color: rgba(93, 173, 226, 0.18);
+      color: #1B6CA8;
+      border: 1.5px solid rgba(93, 173, 226, 0.45);
+      border-radius: 999px;
+      padding: 3px 9px;
+      font-size: 0.72rem;
     }
     .badge-general {
-      background-color: rgba(63, 185, 80, 0.15);
-      color: var(--accent-green);
-      border: 1px solid rgba(63, 185, 80, 0.3);
-      border-radius: 6px;
-      padding: 3px 8px;
-      font-size: 0.75rem;
+      background-color: rgba(39, 174, 96, 0.15);
+      color: #1E8449;
+      border: 1.5px solid rgba(39, 174, 96, 0.4);
+      border-radius: 999px;
+      padding: 3px 9px;
+      font-size: 0.72rem;
     }
     .prob-bar {
-      height: 6px;
-      background: #21262d;
-      border-radius: 3px;
+      height: 8px;
+      background: var(--primary-bg);
+      border: 1px solid rgba(43, 168, 162, 0.25);
+      border-radius: 999px;
       overflow: hidden;
     }
     .prob-fill {
       height: 100%;
-      background: linear-gradient(90deg, #58a6ff, #3fb950);
+      background: linear-gradient(90deg, var(--primary), var(--accent-gold));
+      border-radius: 999px;
       transition: width 0.4s ease;
     }
     .pulse-dot {
@@ -870,13 +1332,13 @@ function renderDashboardHtml() {
       width: 8px;
       height: 8px;
       border-radius: 50%;
-      background-color: var(--accent-green);
-      box-shadow: 0 0 8px var(--accent-green);
+      background-color: var(--success);
+      box-shadow: 0 0 8px rgba(39, 174, 96, 0.7);
       animation: pulse 2s infinite;
     }
     @keyframes pulse {
       0% { opacity: 1; transform: scale(1); }
-      50% { opacity: 0.4; transform: scale(1.2); }
+      50% { opacity: 0.45; transform: scale(1.2); }
       100% { opacity: 1; transform: scale(1); }
     }
     .trend-chart-box {
@@ -887,42 +1349,49 @@ function renderDashboardHtml() {
     .trend-tooltip {
       position: absolute;
       display: none;
-      background: rgba(22, 27, 34, 0.95);
-      border: 1px solid #30363d;
-      border-radius: 8px;
+      background: var(--cream);
+      color: var(--ink-dark);
+      border: 2px solid var(--border-dark);
+      border-radius: 12px;
       padding: 8px 12px;
       font-size: 0.75rem;
       pointer-events: none;
       z-index: 10;
-      box-shadow: 0 8px 24px rgba(0,0,0,0.6);
+      box-shadow: var(--shadow-teal-glow);
       max-width: 320px;
     }
     .skill-card {
-      transition: transform 0.15s ease, border-color 0.15s ease;
-      background: rgba(255,255,255,0.02);
-      border: 1px solid var(--card-border);
-      border-radius: 10px;
+      transition: transform 0.18s cubic-bezier(0.34, 1.56, 0.64, 1), border-color 0.18s ease, box-shadow 0.18s ease;
+      background: var(--surface-card);
+      border: 1.5px solid var(--border-soft);
+      border-left: 5px solid var(--primary-light);
+      border-radius: 16px;
+      box-shadow: var(--shadow-card);
     }
     .skill-card:hover {
-      border-color: rgba(88, 166, 255, 0.45) !important;
-      background: rgba(255,255,255,0.04);
+      border-color: var(--primary) !important;
+      border-left-color: var(--accent-gold) !important;
+      box-shadow: var(--shadow-accent-glow);
       transform: translateY(-2px);
     }
     .pill-stat {
-      background: rgba(255, 255, 255, 0.04);
-      border: 1px solid var(--card-border);
-      border-radius: 20px;
+      background: var(--surface-card);
+      border: 1.5px solid var(--border-soft);
+      border-radius: 999px;
       padding: 4px 12px;
       font-size: 0.8rem;
+      box-shadow: var(--shadow-sm);
     }
     .x-small { font-size: 0.75rem; }
     .pip-overlay {
       box-sizing: border-box;
       width: 290px;
       max-width: 290px;
-      background: #0d1117;
-      border: 1px solid rgba(255, 255, 255, 0.15);
-      border-radius: 10px;
+      background: var(--surface-card);
+      border: 2px solid var(--border-dark);
+      border-left: 5px solid var(--accent-gold);
+      border-radius: 16px;
+      box-shadow: var(--shadow-teal-glow);
     }
     body:not(.pip-mode) .pip-overlay {
       display: none;
@@ -932,7 +1401,7 @@ function renderDashboardHtml() {
       margin: 0 !important;
       box-sizing: border-box !important;
       overflow-x: hidden !important;
-      background: #090d13 !important;
+      background: var(--surface-base) !important;
       display: flex !important;
       justify-content: center !important;
       align-items: center !important;
@@ -950,19 +1419,27 @@ function renderDashboardHtml() {
 <body class="p-3 p-md-4">
   <div id="fullDashboardContainer" class="container-fluid max-w-1400" style="max-width: 1400px;">
     
-    <!-- Top Navbar -->
-    <header class="d-flex flex-wrap justify-content-between align-items-center pb-3 mb-4 border-bottom border-secondary-subtle">
+    <!-- Top Navbar (Flip7 3-layer logo + ribbon) -->
+    <header class="flip7-header d-flex flex-wrap justify-content-between align-items-center mb-4">
       <div class="d-flex align-items-center gap-3">
-        <div class="p-2 rounded bg-primary bg-opacity-10 text-primary border border-primary border-opacity-25">
-          <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon>
-          </svg>
+        <div class="flip7-logo" aria-label="agy-smart Flip7 emblem">
+          <div class="flip7-fan">
+            <span class="flip7-fan-card"></span>
+            <span class="flip7-fan-card"></span>
+            <span class="flip7-fan-card"></span>
+            <span class="flip7-fan-card"></span>
+            <span class="flip7-fan-card"></span>
+            <div class="flip7-title-plate">
+              <span class="flip7-word-main">AGY</span><span class="flip7-word-accent">1</span>
+            </div>
+          </div>
+          <div class="flip7-ribbon">SYS-ONE</div>
         </div>
         <div>
-          <h4 class="mb-0 fw-bold d-flex align-items-center gap-2">
-            agy-smart <span class="badge bg-primary bg-opacity-25 text-info border border-info border-opacity-25 fs-6">System 1 Router</span>
+          <h4 class="mb-0 fw-extrabold d-flex align-items-center gap-2" style="font-weight:800; letter-spacing:0.03em; color:var(--primary-dark);">
+            agy-smart <span class="badge bg-warning bg-opacity-50 text-dark border border-dark border-opacity-25 fs-6">System 1 Router</span>
           </h4>
-          <small class="text-secondary">TypeSafe Jev Model Metered Performance Dashboard</small>
+          <small class="text-secondary fw-semibold">TypeSafe Jev Model Metered Performance Dashboard</small>
         </div>
       </div>
       <div class="d-flex align-items-center gap-2 mt-2 mt-sm-0 flex-wrap">
@@ -1034,6 +1511,13 @@ function renderDashboardHtml() {
               <small class="text-secondary">Timeout limit before graceful fallback.</small>
             </div>
 
+            <!-- Compressor Threshold -->
+            <div class="mb-3">
+              <label for="cfgCompressThreshold" class="form-label small text-secondary fw-bold mb-1">COMPRESSOR THRESHOLD (CHARS)</label>
+              <input type="number" class="form-control bg-black border-secondary text-light mono" id="cfgCompressThreshold" min="50" max="2000" step="50" value="200">
+              <small class="text-secondary">Minimum prompt length before auto-pruning triggers.</small>
+            </div>
+
             <!-- Verbose Toggle -->
             <div class="form-check form-switch mb-2">
               <input class="form-check-input" type="checkbox" role="switch" id="cfgVerbose">
@@ -1054,7 +1538,7 @@ function renderDashboardHtml() {
     <div class="row g-3 mb-4">
       
       <!-- Meter 1: Latency Speedometer -->
-      <div class="col-12 col-sm-6 col-xl-3">
+      <div class="col-12 col-sm-6 col-xl">
         <div class="card h-100 p-3">
           <div class="d-flex justify-content-between align-items-center mb-2">
             <span class="text-secondary small fw-bold text-uppercase">Avg Response Speed</span>
@@ -1062,8 +1546,8 @@ function renderDashboardHtml() {
           </div>
           <div class="meter-circle my-1">
             <svg class="meter-gauge-svg" viewBox="0 0 100 100">
-              <circle cx="50" cy="50" r="40" fill="none" stroke="#21262d" stroke-width="12" stroke-dasharray="125.6 251.2"></circle>
-              <circle id="gaugeLatency" cx="50" cy="50" r="40" fill="none" stroke="#3fb950" stroke-width="12" stroke-dasharray="0 251.2" stroke-linecap="round" style="transition: stroke-dasharray 0.6s ease;"></circle>
+              <circle cx="50" cy="50" r="40" fill="none" stroke="#E8F6F5" stroke-width="12" stroke-dasharray="125.6 251.2"></circle>
+              <circle id="gaugeLatency" cx="50" cy="50" r="40" fill="none" stroke="#2BA8A2" stroke-width="12" stroke-dasharray="0 251.2" stroke-linecap="round" style="transition: stroke-dasharray 0.6s ease;"></circle>
             </svg>
             <div class="meter-value-overlay">
               <span id="meterLatencyVal" class="fs-3 fw-bold mono text-light">--</span>
@@ -1078,8 +1562,8 @@ function renderDashboardHtml() {
         </div>
       </div>
 
-      <!-- Meter 2: Token Efficiency Gauge -->
-      <div class="col-12 col-sm-6 col-xl-3">
+      <!-- Meter 2: Skill Efficiency Gauge -->
+      <div class="col-12 col-sm-6 col-xl">
         <div class="card h-100 p-3">
           <div class="d-flex justify-content-between align-items-center mb-2">
             <span class="text-secondary small fw-bold text-uppercase">Context Efficiency</span>
@@ -1087,8 +1571,8 @@ function renderDashboardHtml() {
           </div>
           <div class="meter-circle my-1">
             <svg class="meter-gauge-svg" viewBox="0 0 100 100">
-              <circle cx="50" cy="50" r="40" fill="none" stroke="#21262d" stroke-width="12" stroke-dasharray="125.6 251.2"></circle>
-              <circle id="gaugeTokens" cx="50" cy="50" r="40" fill="none" stroke="#58a6ff" stroke-width="12" stroke-dasharray="0 251.2" stroke-linecap="round" style="transition: stroke-dasharray 0.6s ease;"></circle>
+              <circle cx="50" cy="50" r="40" fill="none" stroke="#E8F6F5" stroke-width="12" stroke-dasharray="125.6 251.2"></circle>
+              <circle id="gaugeTokens" cx="50" cy="50" r="40" fill="none" stroke="#5DADE2" stroke-width="12" stroke-dasharray="0 251.2" stroke-linecap="round" style="transition: stroke-dasharray 0.6s ease;"></circle>
             </svg>
             <div class="meter-value-overlay">
               <span id="meterTokenPct" class="fs-3 fw-bold mono text-info">--</span>
@@ -1097,27 +1581,58 @@ function renderDashboardHtml() {
           </div>
           <div class="d-flex justify-content-between text-secondary x-small px-2 mt-1">
             <span class="mono">0%</span>
-            <span class="mono text-center">Avg Reduction</span>
+            <span class="mono text-center">Skill Reduction</span>
             <span class="mono">100%</span>
           </div>
         </div>
       </div>
 
+      <!-- Meter 2.5: Context Compressor Savings Gauge -->
+      <div class="col-12 col-sm-6 col-xl">
+        <div class="card h-100 p-3">
+          <div class="d-flex justify-content-between align-items-center mb-2">
+            <span class="text-secondary small fw-bold text-uppercase">Context Compressor Savings</span>
+            <span class="badge bg-purple bg-opacity-10 text-purple border border-purple border-opacity-25" style="color:#bc8cff; border-color:#bc8cff40;">Pruning</span>
+          </div>
+          <div class="meter-circle my-1">
+            <svg class="meter-gauge-svg" viewBox="0 0 100 100">
+              <circle cx="50" cy="50" r="40" fill="none" stroke="#FFF8E7" stroke-width="12" stroke-dasharray="125.6 251.2"></circle>
+              <circle id="gaugeCompressor" cx="50" cy="50" r="40" fill="none" stroke="#EF6C4A" stroke-width="12" stroke-dasharray="0 251.2" stroke-linecap="round" style="transition: stroke-dasharray 0.6s ease;"></circle>
+            </svg>
+            <div class="meter-value-overlay">
+              <span id="meterCompressorPct" class="fs-3 fw-bold mono" style="color:#bc8cff;">--</span>
+              <small class="text-secondary">%</small>
+            </div>
+          </div>
+          <div class="d-flex justify-content-between text-secondary x-small px-2 mt-1">
+            <span class="mono">Pruned: <span id="meterCompressorTokens" class="text-light mono">0</span></span>
+            <span class="mono">Saved: <span id="meterCompressorCost" class="text-success mono">$0.0000</span></span>
+          </div>
+        </div>
+      </div>
+
       <!-- Meter 3: Cumulative Tokens Saved & Real Cost Saved -->
-      <div class="col-12 col-sm-6 col-xl-3">
-        <div class="card h-100 p-3 d-flex flex-column justify-content-between">
+      <div class="col-12 col-sm-6 col-xl">
+        <div class="card accent-gold h-100 p-3 d-flex flex-column justify-content-between">
           <div>
             <div class="d-flex justify-content-between align-items-center mb-2">
-              <span class="text-secondary small fw-bold text-uppercase">Total Tokens Saved</span>
-              <span class="badge bg-purple bg-opacity-10 text-warning border border-warning border-opacity-25">Cumulative</span>
+              <span class="text-secondary small fw-bold text-uppercase">Total Combined Savings</span>
+              <span class="badge bg-purple bg-opacity-10 text-warning border border-warning border-opacity-25">Combined</span>
             </div>
             <h2 id="totalTokensVal" class="mono fw-bold text-warning mb-1">--</h2>
-            <p class="small text-secondary mb-0">Tokens prevented from flooding LLM system prompt</p>
+            <div class="d-flex justify-content-between x-small text-secondary mb-1">
+              <span>Skills: <span id="totalSkillTokensBreakdown" class="mono text-info">--</span></span>
+              <span>Pruned: <span id="totalCompTokensBreakdown" class="mono" style="color:#bc8cff;">--</span></span>
+            </div>
           </div>
           <div class="pt-2 border-top border-secondary-subtle">
             <div class="d-flex justify-content-between align-items-center mb-1">
               <span class="small text-secondary">Real Cost Saved:</span>
               <span id="estCostVal" class="mono fw-bold text-success fs-5">$0.0000</span>
+            </div>
+            <div class="d-flex justify-content-between x-small text-secondary mb-1">
+              <span>Skills: <span id="skillCostBreakdown" class="mono text-light">$0.0000</span></span>
+              <span>Pruned: <span id="compCostBreakdown" class="mono text-success">$0.0000</span></span>
             </div>
             <div class="d-flex justify-content-between align-items-center gap-1">
               <small class="text-secondary x-small text-truncate">Price Simulator:</small>
@@ -1130,7 +1645,7 @@ function renderDashboardHtml() {
       </div>
 
       <!-- Meter 4: Routing Ratio -->
-      <div class="col-12 col-sm-6 col-xl-3">
+      <div class="col-12 col-sm-6 col-xl">
         <div class="card h-100 p-3 d-flex flex-column justify-content-between">
           <div>
             <div class="d-flex justify-content-between align-items-center mb-2">
@@ -1217,6 +1732,14 @@ function renderDashboardHtml() {
               </div>
             </div>
 
+            <div class="d-flex justify-content-between align-items-center mb-2">
+              <div class="form-check form-switch mb-0">
+                <input class="form-check-input" type="checkbox" role="switch" id="testCompressToggle" checked>
+                <label class="form-check-label small text-secondary" for="testCompressToggle">⚡ Enable Context Compressor & Token Pruning</label>
+              </div>
+              <span class="x-small text-secondary mono">Prunes logs, stack traces & boilerplate</span>
+            </div>
+
             <div class="row g-2 mb-3">
               <div class="col-12 col-md-8">
                 <input type="text" id="testPromptInput" class="form-control mono bg-dark border-secondary text-light" placeholder="e.g. continue or optimize postgresql query" value="optimize postgresql query with joins">
@@ -1241,6 +1764,30 @@ function renderDashboardHtml() {
                   <span id="liveLatencyBadge" class="badge bg-success mono fs-6">0 ms</span>
                 </div>
               </div>
+
+              <!-- Side-by-Side Prompt Token Delta Display -->
+              <div id="liveCompressorDeltaBox" class="p-2 mb-3 rounded bg-dark border border-secondary-subtle">
+                <div class="d-flex justify-content-between align-items-center mb-1">
+                  <span class="small fw-bold text-light">⚡ Context Compression Delta</span>
+                  <span id="liveCompressorDelta" class="badge bg-purple bg-opacity-25 text-purple border border-purple border-opacity-25 mono" style="color:#bc8cff; border-color:#bc8cff40;">-0%</span>
+                </div>
+                <div class="row g-2">
+                  <div class="col-6">
+                    <div class="p-2 rounded bg-black bg-opacity-50">
+                      <small class="text-secondary d-block x-small">Raw Input</small>
+                      <span id="liveRawTokens" class="mono fw-bold text-light">0 tokens</span>
+                    </div>
+                  </div>
+                  <div class="col-6">
+                    <div class="p-2 rounded bg-black bg-opacity-50">
+                      <small class="text-secondary d-block x-small">Pruned Input</small>
+                      <span id="liveCompressedTokens" class="mono fw-bold text-success">0 tokens</span>
+                    </div>
+                  </div>
+                </div>
+                <div id="liveCompressedTextPreview" class="mt-2 text-secondary x-small mono text-truncate" style="display: none;"></div>
+              </div>
+
               <div class="row g-2 mb-2">
                 <div class="col-sm-6">
                   <small class="text-secondary d-block">Matched Skills:</small>
@@ -1287,7 +1834,7 @@ function renderDashboardHtml() {
         <button class="btn btn-sm btn-outline-danger" onclick="clearTelemetry()">Clear Logs</button>
       </div>
       <div class="table-responsive">
-        <table class="table table-dark table-hover mb-0 align-middle">
+        <table class="table table-hover mb-0 align-middle">
           <thead>
             <tr class="text-secondary small text-uppercase">
               <th style="width: 105px;">Time</th>
@@ -1374,6 +1921,10 @@ function renderDashboardHtml() {
           <span class="text-secondary x-small">Tokens Saved</span>
           <span id="pipTokensSaved" class="text-info mono x-small">0 tok</span>
         </div>
+        <div class="d-flex justify-content-between align-items-center mt-1 pt-1 border-top border-secondary-subtle">
+          <span class="text-secondary x-small" style="font-size: 0.68rem;">⚡ Prompt Pruned</span>
+          <span id="pipCompressorSaved" class="mono text-warning x-small" style="font-size: 0.68rem;">+0 tok (0%)</span>
+        </div>
       </div>
     </div>
   </div>
@@ -1383,6 +1934,15 @@ function renderDashboardHtml() {
     let cachedMetrics = {};
     let cachedModels = [];
     let catalogFilter = 'all';
+
+    function escapeHtml(str) {
+      return String(str ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+    }
 
     async function fetchMetrics() {
       try {
@@ -1446,12 +2006,12 @@ function renderDashboardHtml() {
       const costEl = document.getElementById('estCostVal');
       if (!costEl) return;
       if (val === 'actual') {
-        costEl.textContent = '$' + (cachedMetrics.estimatedCostSavedUsd || '0.0000');
+        costEl.textContent = '$' + (cachedMetrics.combinedCostSavedUsd || cachedMetrics.estimatedCostSavedUsd || '0.0000');
         return;
       }
       const m = cachedModels.find(x => x.id === val);
       if (!m) return;
-      const totalTokens = cachedMetrics.totalTokensSaved || 0;
+      const totalTokens = cachedMetrics.combinedTokensSaved !== undefined ? cachedMetrics.combinedTokensSaved : (cachedMetrics.totalTokensSaved || 0);
       const simCost = (totalTokens / 1000000) * m.inputPerM;
       costEl.textContent = '$' + simCost.toFixed(4);
     }
@@ -1467,6 +2027,9 @@ function renderDashboardHtml() {
       }
       if (document.getElementById('cfgTimeoutMs')) {
         document.getElementById('cfgTimeoutMs').value = cfg.timeoutMs;
+      }
+      if (document.getElementById('cfgCompressThreshold') && cfg.compressThreshold !== undefined) {
+        document.getElementById('cfgCompressThreshold').value = cfg.compressThreshold;
       }
       if (document.getElementById('cfgVerbose')) {
         document.getElementById('cfgVerbose').checked = Boolean(cfg.verbose);
@@ -1492,6 +2055,7 @@ function renderDashboardHtml() {
           threshold: parseFloat(document.getElementById('cfgThreshold').value),
           maxSkills: parseInt(document.getElementById('cfgMaxSkills').value, 10),
           timeoutMs: parseInt(document.getElementById('cfgTimeoutMs').value, 10),
+          compressThreshold: parseInt(document.getElementById('cfgCompressThreshold')?.value || 200, 10),
           verbose: document.getElementById('cfgVerbose').checked
         };
         const res = await fetch('/api/config', {
@@ -1545,7 +2109,7 @@ function renderDashboardHtml() {
       const chartH = H - padT - padB;
 
       const maxLat = Math.max(1200, ...latencies, 2000);
-      const maxTok = 3300;
+      const maxTok = Math.max(100, ...trendLogs.map(l => l.tokensSaved || 0));
       const count = trendLogs.length;
       const stepX = count > 1 ? chartW / (count - 1) : chartW / 2;
 
@@ -1556,21 +2120,21 @@ function renderDashboardHtml() {
       yTicks.forEach(t => {
         const y = padT + chartH * (1 - t);
         const latVal = Math.round(maxLat * t);
-        svgHtml += \`<line x1="\${padL}" y1="\${y}" x2="\${W - padR}" y2="\${y}" stroke="#21262d" stroke-dasharray="3 3"/>\`;
-        svgHtml += \`<text x="\${padL - 8}" y="\${y + 4}" fill="#6e7681" font-size="10" text-anchor="end" class="mono">\${latVal}ms</text>\`;
+        svgHtml += \`<line x1="\${padL}" y1="\${y}" x2="\${W - padR}" y2="\${y}" stroke="#D6EAE8" stroke-dasharray="3 3"/>\`;
+        svgHtml += \`<text x="\${padL - 8}" y="\${y + 4}" fill="#527977" font-size="10" text-anchor="end" class="mono">\${latVal}ms</text>\`;
       });
 
       // Bottom baseline
-      svgHtml += \`<line x1="\${padL}" y1="\${H - padB}" x2="\${W - padR}" y2="\${H - padB}" stroke="#30363d"/>\`;
+      svgHtml += \`<line x1="\${padL}" y1="\${H - padB}" x2="\${W - padR}" y2="\${H - padB}" stroke="#2BA8A2" stroke-width="1.5"/>\`;
 
-      // Token Saved Bars (Cyan)
+      // Token Saved Bars (Teal)
       trendLogs.forEach((l, i) => {
         const x = count === 1 ? padL + chartW / 2 : padL + i * stepX;
         const barW = Math.max(8, Math.min(24, (chartW / count) * 0.45));
         const tokH = Math.min(chartH, ((l.tokensSaved || 0) / maxTok) * chartH);
         const y = (H - padB) - tokH;
         svgHtml += \`
-          <rect x="\${x - barW/2}" y="\${y}" width="\${barW}" height="\${tokH}" fill="#58a6ff" opacity="0.3" rx="2"
+          <rect x="\${x - barW/2}" y="\${y}" width="\${barW}" height="\${tokH}" fill="#2BA8A2" opacity="0.32" rx="4"
                 data-idx="\${i}" class="chart-hover-target"/>
         \`;
       });
@@ -1585,14 +2149,14 @@ function renderDashboardHtml() {
 
       if (points.length > 1) {
         const pathData = points.map((p, idx) => (idx === 0 ? \`M \${p.x} \${p.y}\` : \`L \${p.x} \${p.y}\`)).join(' ');
-        svgHtml += \`<path d="\${pathData}" fill="none" stroke="#3fb950" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>\`;
+        svgHtml += \`<path d="\${pathData}" fill="none" stroke="#EF6C4A" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>\`;
       }
 
       // Latency node dots
       points.forEach(p => {
-        const color = p.log.latencyMs < 800 ? '#3fb950' : (p.log.latencyMs < 1400 ? '#d29922' : '#f85149');
+        const color = p.log.latencyMs < 800 ? '#27AE60' : (p.log.latencyMs < 1400 ? '#FFD23F' : '#EF6C4A');
         svgHtml += \`
-          <circle cx="\${p.x}" cy="\${p.y}" r="4" fill="\${color}" stroke="#161b22" stroke-width="2"
+          <circle cx="\${p.x}" cy="\${p.y}" r="4.5" fill="\${color}" stroke="#1E3A38" stroke-width="1.8"
                   data-idx="\${p.i}" class="chart-hover-target" style="cursor:pointer;"/>
         \`;
       });
@@ -1610,7 +2174,7 @@ function renderDashboardHtml() {
             ? log.matchedSkills.join(', ') 
             : 'General Mode (0 skills)';
           tooltip.innerHTML = \`
-            <div class="fw-bold mb-1 text-light text-truncate">\${log.prompt || 'Untitled'}</div>
+            <div class="fw-bold mb-1 text-light text-truncate">\${escapeHtml(log.prompt || 'Untitled')}</div>
             <div class="d-flex justify-content-between mb-1 mono">
               <span class="text-secondary">Latency:</span>
               <span class="\${log.latencyMs < 800 ? 'text-success' : 'text-warning'} fw-bold">\${log.latencyMs}ms</span>
@@ -1620,7 +2184,7 @@ function renderDashboardHtml() {
               <span class="text-info fw-bold">+\${(log.tokensSaved || 0).toLocaleString()}</span>
             </div>
             <div class="text-secondary x-small mt-1 text-truncate">
-              <span class="text-light">Skills:</span> \${skillsList}
+              <span class="text-light">Skills:</span> \${escapeHtml(skillsList)}
             </div>
           \`;
           tooltip.style.display = 'block';
@@ -1708,32 +2272,37 @@ function renderDashboardHtml() {
 
         const calibDeltas = (cachedMetrics.calibration && (cachedMetrics.calibration.deltas || cachedMetrics.calibration.recommendations)) || {};
         const rec = calibDeltas[s.name];
+        const safeName = escapeHtml(s.name);
+        const safeDesc = escapeHtml(s.description || '');
+        const safeSample = escapeHtml(sample);
+        const safeDir = escapeHtml(s.dirPath ? s.dirPath.split(/[\\\\/]/).slice(-2).join('/') : '');
         let calibBadgeHtml = '';
         if (rec) {
+          const safeReason = escapeHtml(rec.reason || '');
           if (rec.delta > 0) {
             calibBadgeHtml = \`
               <div class="d-flex justify-content-between align-items-center mt-2 pt-1 border-top border-secondary-subtle">
-                <span class="badge bg-success bg-opacity-25 text-success border border-success border-opacity-25 mono x-small" title="\${rec.reason}">
+                <span class="badge bg-success bg-opacity-25 text-success border border-success border-opacity-25 mono x-small" title="\${safeReason}">
                   +\${rec.delta.toFixed(1)}x rec (\${rec.recommended.toFixed(1)}x)
                 </span>
-                <button type="button" class="btn btn-sm btn-outline-info px-1 py-0 x-small mono fw-bold" onclick="applySingleCalibration('\${s.name}', \${rec.recommended})">
+                <button type="button" class="btn btn-sm btn-outline-info px-1 py-0 x-small mono fw-bold" data-skill="\${safeName}" onclick="applySingleCalibration(this.dataset.skill, \${rec.recommended})">
                   Apply
                 </button>
               </div>\`;
           } else if (rec.delta < 0) {
             calibBadgeHtml = \`
               <div class="d-flex justify-content-between align-items-center mt-2 pt-1 border-top border-secondary-subtle">
-                <span class="badge bg-warning bg-opacity-25 text-warning border border-warning border-opacity-25 mono x-small" title="\${rec.reason}">
+                <span class="badge bg-warning bg-opacity-25 text-warning border border-warning border-opacity-25 mono x-small" title="\${safeReason}">
                   \${rec.delta.toFixed(1)}x rec (\${rec.recommended.toFixed(1)}x)
                 </span>
-                <button type="button" class="btn btn-sm btn-outline-info px-1 py-0 x-small mono fw-bold" onclick="applySingleCalibration('\${s.name}', \${rec.recommended})">
+                <button type="button" class="btn btn-sm btn-outline-info px-1 py-0 x-small mono fw-bold" data-skill="\${safeName}" onclick="applySingleCalibration(this.dataset.skill, \${rec.recommended})">
                   Apply
                 </button>
               </div>\`;
           } else {
             calibBadgeHtml = \`
               <div class="d-flex justify-content-between align-items-center mt-2 pt-1 border-top border-secondary-subtle">
-                <span class="badge bg-secondary bg-opacity-25 text-secondary mono x-small" title="\${rec.reason}">
+                <span class="badge bg-secondary bg-opacity-25 text-secondary mono x-small" title="\${safeReason}">
                   Optimal ✓
                 </span>
               </div>\`;
@@ -1745,32 +2314,33 @@ function renderDashboardHtml() {
             <div class="skill-card p-3 h-100 d-flex flex-column justify-content-between">
               <div>
                 <div class="d-flex justify-content-between align-items-start mb-2">
-                  <span class="mono fw-bold text-info fs-6">\${s.name}</span>
+                  <span class="mono fw-bold text-info fs-6">\${safeName}</span>
                   <span class="badge \${isTriggered ? 'bg-success bg-opacity-25 text-success border border-success border-opacity-25' : 'bg-secondary bg-opacity-25 text-secondary'} mono">
                     \${hits} hits (\${rate}%)
                   </span>
                 </div>
-                <p class="small text-secondary mb-2" style="display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden;" title="\${s.description}">
-                  \${s.description}
+                <p class="small text-secondary mb-2" style="display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden;" title="\${safeDesc}">
+                  \${safeDesc}
                 </p>
                 <div class="my-2 p-2 rounded bg-black bg-opacity-25 border border-secondary-subtle">
                   <div class="d-flex justify-content-between align-items-center mb-1">
                     <span class="x-small text-secondary text-uppercase fw-bold">Sensitivity Multiplier</span>
-                    <span id="weightBadge_\${s.name}" class="badge \${weightBadgeClass} mono x-small">
+                    <span id="weightBadge_\${safeName}" class="badge \${weightBadgeClass} mono x-small">
                       \${currentWeight.toFixed(1)}x
                     </span>
                   </div>
                   <input type="range" class="form-range" min="0.1" max="2.0" step="0.1" value="\${currentWeight}"
-                    oninput="onSkillWeightInput('\${s.name}', this.value)"
-                    onchange="updateSkillWeight('\${s.name}', this.value)">
+                    data-skill="\${safeName}"
+                    oninput="onSkillWeightInput(this.dataset.skill, this.value)"
+                    onchange="updateSkillWeight(this.dataset.skill, this.value)">
                   \${calibBadgeHtml}
                 </div>
               </div>
               <div class="pt-2 border-top border-secondary-subtle d-flex justify-content-between align-items-center">
                 <span class="x-small text-secondary mono text-truncate" style="max-width: 140px;">
-                  \${s.dirPath ? s.dirPath.split(/[\\\\/]/).slice(-2).join('/') : ''}
+                  \${safeDir}
                 </span>
-                <button class="btn btn-sm btn-outline-primary px-2 py-1 x-small fw-bold" onclick="testSkill('\${sample}')">
+                <button class="btn btn-sm btn-outline-primary px-2 py-1 x-small fw-bold" data-prompt="\${safeSample}" onclick="testSkill(this.dataset.prompt)">
                   ⚡ Test Prompt
                 </button>
               </div>
@@ -1838,9 +2408,9 @@ function renderDashboardHtml() {
       const latDash = latFraction * 125.6;
       const gaugeLat = document.getElementById('gaugeLatency');
       gaugeLat.setAttribute('stroke-dasharray', \`\${latDash} 251.2\`);
-      if (lat < 800) gaugeLat.setAttribute('stroke', '#3fb950');
-      else if (lat < 1400) gaugeLat.setAttribute('stroke', '#d29922');
-      else gaugeLat.setAttribute('stroke', '#f85149');
+      if (lat < 800) gaugeLat.setAttribute('stroke', '#27AE60');
+      else if (lat < 1400) gaugeLat.setAttribute('stroke', '#FFD23F');
+      else gaugeLat.setAttribute('stroke', '#EF6C4A');
 
       // 2. Token Efficiency Meter
       const pct = data.avgTokenSavingsPct || 0;
@@ -1848,8 +2418,29 @@ function renderDashboardHtml() {
       const tokenDash = (pct / 100) * 125.6;
       document.getElementById('gaugeTokens').setAttribute('stroke-dasharray', \`\${tokenDash} 251.2\`);
 
+      // 2.5 Context Compressor Meter
+      const compPct = data.avgCompressionRatio || 0;
+      const compPctEl = document.getElementById('meterCompressorPct');
+      if (compPctEl) compPctEl.textContent = compPct;
+      const compDash = (compPct / 100) * 125.6;
+      const gaugeComp = document.getElementById('gaugeCompressor');
+      if (gaugeComp) gaugeComp.setAttribute('stroke-dasharray', \`\${compDash} 251.2\`);
+      const compTokEl = document.getElementById('meterCompressorTokens');
+      if (compTokEl) compTokEl.textContent = (data.totalCompressionTokensSaved || 0).toLocaleString();
+      const compCostEl = document.getElementById('meterCompressorCost');
+      if (compCostEl) compCostEl.textContent = '$' + (data.compressionCostSavedUsd || '0.0000');
+
       // 3. Totals
-      document.getElementById('totalTokensVal').textContent = (data.totalTokensSaved || 0).toLocaleString();
+      const combinedTokens = data.combinedTokensSaved !== undefined ? data.combinedTokensSaved : (data.totalTokensSaved || 0);
+      document.getElementById('totalTokensVal').textContent = combinedTokens.toLocaleString();
+      const skillTokEl = document.getElementById('totalSkillTokensBreakdown');
+      if (skillTokEl) skillTokEl.textContent = (data.totalSkillTokensSaved !== undefined ? data.totalSkillTokensSaved : (data.totalTokensSaved || 0)).toLocaleString();
+      const compTokBreakdownEl = document.getElementById('totalCompTokensBreakdown');
+      if (compTokBreakdownEl) compTokBreakdownEl.textContent = (data.totalCompressionTokensSaved || 0).toLocaleString();
+      const skillCostEl = document.getElementById('skillCostBreakdown');
+      if (skillCostEl) skillCostEl.textContent = '$' + (data.skillCostSavedUsd || data.estimatedCostSavedUsd || '0.0000');
+      const compCostBreakdownEl = document.getElementById('compCostBreakdown');
+      if (compCostBreakdownEl) compCostBreakdownEl.textContent = '$' + (data.compressionCostSavedUsd || '0.0000');
       const currentSim = document.getElementById('simModelSelect')?.value || 'actual';
       recalcCostWithModel(currentSim);
 
@@ -1903,7 +2494,7 @@ function renderDashboardHtml() {
           const timeStr = d.toLocaleTimeString();
           let skillsHtml = '';
           if (l.matchedSkills && l.matchedSkills.length > 0) {
-            skillsHtml = l.matchedSkills.map(s => \`<span class="badge badge-skill me-1 mb-1">\${s}</span>\`).join(' ');
+            skillsHtml = l.matchedSkills.map(s => \`<span class="badge badge-skill me-1 mb-1">\${escapeHtml(s)}</span>\`).join('');
           } else {
             skillsHtml = '<span class="badge badge-general">General (0 skills)</span>';
           }
@@ -1925,17 +2516,23 @@ function renderDashboardHtml() {
           }
 
           const modelName = l.modelName || l.model || 'Gemini 3.8 Flash (current)';
-          const costDisplay = l.costSavedUsd ? '+$' + l.costSavedUsd : '+$0.0000';
+          const safeModelName = escapeHtml(modelName);
+          const safePrompt = escapeHtml(l.prompt || '');
+          const costDisplay = l.combinedCostSavedUsd ? '+$' + l.combinedCostSavedUsd : (l.costSavedUsd ? '+$' + l.costSavedUsd : '+$0.0000');
+          const tokSavedTotal = l.combinedTokensSaved !== undefined ? l.combinedTokensSaved : (l.tokensSaved || 0);
+          const compBadge = (l.compressionTokensSaved && l.compressionTokensSaved > 0)
+            ? \`<span class="badge bg-purple bg-opacity-25 text-purple border border-purple border-opacity-25 me-1 mb-1" style="color:#bc8cff;" title="Pruned \${l.compressionTokensSaved} tokens">⚡ -\${l.compressionRatio}%</span>\`
+            : '';
 
           return \`
             <tr>
               <td class="mono small text-secondary">\${timeStr}</td>
-              <td><span class="badge \${badgeColor} mono x-small text-truncate" style="max-width: 135px;" title="\${modelName}">\${modelName}</span></td>
-              <td class="text-truncate" style="max-width: 260px;" title="\${l.prompt}">\${l.prompt}</td>
+              <td><span class="badge \${badgeColor} mono x-small text-truncate" style="max-width: 135px;" title="\${safeModelName}">\${safeModelName}</span></td>
+              <td class="text-truncate" style="max-width: 260px;" title="\${safePrompt}">\${safePrompt}</td>
               <td class="text-center"><span class="badge \${effBadgeClass} mono x-small">\${eff.toUpperCase()}</span></td>
-              <td>\${skillsHtml}</td>
+              <td>\${compBadge}\${skillsHtml}</td>
               <td class="mono text-end \${l.latencyMs < 1000 ? 'text-success' : 'text-warning'}">\${l.latencyMs}ms</td>
-              <td class="mono text-end text-info">+\${(l.tokensSaved || 0).toLocaleString()}</td>
+              <td class="mono text-end text-info">+\${tokSavedTotal.toLocaleString()}</td>
               <td class="mono text-end text-success fw-bold">\${costDisplay}</td>
             </tr>
           \`;
@@ -1949,6 +2546,8 @@ function renderDashboardHtml() {
       const prompt = input.value.trim();
       const prevContext = document.getElementById('testContextInput')?.value.trim() || '';
       const model = document.getElementById('testModelSelect')?.value || 'gemini-3-8-flash';
+      const compressToggle = document.getElementById('testCompressToggle');
+      const compress = compressToggle ? compressToggle.checked : true;
       if (!prompt) return;
 
       const btn = document.getElementById('btnTestPrompt');
@@ -1962,7 +2561,7 @@ function renderDashboardHtml() {
         const res = await fetch('/api/test', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ prompt, prevContext, model })
+          body: JSON.stringify({ prompt, prevContext, model, compress })
         });
         const data = await res.json();
 
@@ -1980,16 +2579,47 @@ function renderDashboardHtml() {
         }
 
         const costBadge = document.getElementById('liveCostBadge');
-        if (costBadge && data.costSavedUsd) {
-          costBadge.textContent = '💵 SAVED: +$' + data.costSavedUsd + ' (' + (data.modelName || data.model) + ')';
+        const displayCost = data.combinedCostSavedUsd || data.costSavedUsd;
+        if (costBadge && displayCost) {
+          costBadge.textContent = '💵 SAVED: +$' + displayCost + ' (' + (data.modelName || data.model) + ')';
           costBadge.style.display = 'inline-block';
         }
 
-        document.getElementById('liveSavingsVal').textContent = \`+\${(data.tokensSaved || 0).toLocaleString()} tokens (~$\${data.costSavedUsd || '0.0000'} on \${data.modelName || 'Gemini Pro'})\`;
+        const rawTok = data.rawTokens !== undefined ? data.rawTokens : (prompt.length ? Math.max(1, Math.ceil(prompt.length / 4)) : 0);
+        const compTok = data.compressedTokens !== undefined ? data.compressedTokens : rawTok;
+        const compSaved = data.compressionTokensSaved || 0;
+        const compRatio = data.compressionRatio !== undefined 
+          ? (data.compressionRatio <= 1 ? Math.round(data.compressionRatio * 100) : Math.round(data.compressionRatio)) 
+          : 0;
+
+        const deltaBox = document.getElementById('liveCompressorDeltaBox');
+        if (deltaBox) deltaBox.style.display = 'block';
+        const rawEl = document.getElementById('liveRawTokens');
+        if (rawEl) rawEl.textContent = rawTok.toLocaleString() + ' tokens';
+        const compEl = document.getElementById('liveCompressedTokens');
+        if (compEl) compEl.textContent = compTok.toLocaleString() + ' tokens';
+        const deltaBadge = document.getElementById('liveCompressorDelta');
+        if (deltaBadge) {
+          deltaBadge.textContent = '-' + compRatio + '%';
+          deltaBadge.title = 'Pruned ' + compSaved.toLocaleString() + ' tokens (' + (data.compressionLatencyMs || 0) + 'ms)';
+        }
+        const previewEl = document.getElementById('liveCompressedTextPreview');
+        if (previewEl) {
+          if (data.compressedPrompt && data.compressedPrompt !== prompt) {
+            previewEl.style.display = 'block';
+            previewEl.textContent = 'Pruned payload: ' + (data.compressedPrompt.length > 120 ? data.compressedPrompt.slice(0, 120) + '...' : data.compressedPrompt);
+          } else {
+            previewEl.style.display = 'none';
+          }
+        }
+
+        const skillTok = data.skillTokensSaved !== undefined ? data.skillTokensSaved : Math.max(0, (data.tokensSaved || 0) - compSaved);
+        const totalTok = data.combinedTokensSaved !== undefined ? data.combinedTokensSaved : (skillTok + compSaved);
+        document.getElementById('liveSavingsVal').textContent = '+' + totalTok.toLocaleString() + ' tokens (~$' + (displayCost || '0.0000') + ' on ' + (data.modelName || 'Gemini Pro') + ') [Skills: +' + skillTok.toLocaleString() + ' | Pruned: +' + compSaved.toLocaleString() + ']';
 
         const skillsList = document.getElementById('liveSkillsList');
         if (data.matchedSkills && data.matchedSkills.length > 0) {
-          skillsList.innerHTML = data.matchedSkills.map(s => \`<span class="badge badge-skill me-1 mb-1">\${s}</span>\`).join(' ');
+          skillsList.innerHTML = data.matchedSkills.map(s => \`<span class="badge badge-skill me-1 mb-1">\${s}</span>\`).join('');
         } else {
           skillsList.innerHTML = '<span class="badge badge-general">General Mode (Zero tokens wasted)</span>';
         }
@@ -2009,7 +2639,7 @@ function renderDashboardHtml() {
                   <span class="mono \${isMatch ? 'text-success fw-bold' : 'text-secondary'}">\${pct}%</span>
                 </div>
                 <div class="prob-bar">
-                  <div class="prob-fill" style="width: \${pct}%; background: \${isMatch ? '#3fb950' : '#58a6ff'};"></div>
+                  <div class="prob-fill" style="width: \${pct}%; background: \${isMatch ? '#27AE60' : '#2BA8A2'};"></div>
                 </div>
               </div>
             \`;
@@ -2038,10 +2668,20 @@ function renderDashboardHtml() {
       if (activeModel) syncModelUI(activeModel);
 
       const costEl = document.getElementById('pipCostSaved');
-      if (costEl) costEl.textContent = '$' + (cachedMetrics.estimatedCostSavedUsd || '0.0000');
+      if (costEl) costEl.textContent = '$' + (cachedMetrics.combinedCostSavedUsd || cachedMetrics.estimatedCostSavedUsd || '0.0000');
 
       const tokEl = document.getElementById('pipTokensSaved');
-      if (tokEl) tokEl.textContent = (cachedMetrics.totalTokensSaved || 0).toLocaleString() + ' tok';
+      if (tokEl) {
+        const totalTok = cachedMetrics.combinedTokensSaved !== undefined ? cachedMetrics.combinedTokensSaved : (cachedMetrics.totalTokensSaved || 0);
+        tokEl.textContent = totalTok.toLocaleString() + ' tok';
+      }
+
+      const compTok = cachedMetrics.totalCompressionTokensSaved || 0;
+      const compRatio = cachedMetrics.avgCompressionRatio || 0;
+      const pipComp = document.getElementById('pipCompressorSaved');
+      if (pipComp) {
+        pipComp.textContent = '+' + compTok.toLocaleString() + ' tok (' + compRatio + '%)';
+      }
 
       const latestLog = cachedMetrics.recentLogs && cachedMetrics.recentLogs[0];
       const effBadge = document.getElementById('pipEffortBadge');
@@ -2269,11 +2909,13 @@ export function startDashboardWithFallback(startPort = PORT) {
     if (err.code === "EADDRINUSE") {
       // Check if existing dashboard on this port is responsive
       http.get(`http://localhost:${port}/api/metrics`, (res) => {
+        res.resume();
         if (res.statusCode === 200) {
           console.log(`\x1b[32m⚡ agy-smart Dashboard is already running at http://localhost:${port}\x1b[0m`);
           if (process.platform === "win32") {
             exec(`start http://localhost:${port}`);
           }
+          try { server.close(); } catch { /* ignore */ }
         } else {
           // Occupied by something else, close and try next port
           try { server.close(); } catch { /* ignore */ }
@@ -2288,11 +2930,11 @@ export function startDashboardWithFallback(startPort = PORT) {
     }
   });
 
-  server.listen(port, () => {
-    console.log(`\x1b[32m🚀 agy-smart Performance Dashboard running at http://localhost:${port}\x1b[0m`);
+  server.listen(port, "127.0.0.1", () => {
+    console.log(`\x1b[32m🚀 agy-smart Performance Dashboard running at http://127.0.0.1:${port}\x1b[0m`);
     console.log(`\x1b[90mPress Ctrl+C to stop the dashboard server.\x1b[0m`);
     if (process.platform === "win32") {
-      exec(`start http://localhost:${port}`);
+      exec(`start http://127.0.0.1:${port}`);
     }
   });
 
@@ -2301,15 +2943,7 @@ export function startDashboardWithFallback(startPort = PORT) {
 
 // Auto-run if executed directly
 const currentFilePath = new URL(import.meta.url).pathname;
-const invokedRaw = process.argv[1]?.replace(/\\/g, "/");
-const stripDrive = (p) => p.replace(/^[A-Za-z]:/, "");
-let isMainEntry = !!invokedRaw && currentFilePath.endsWith(stripDrive(invokedRaw));
-if (!isMainEntry && invokedRaw) {
-  try {
-    const realInvoked = fs.realpathSync(invokedRaw).replace(/\\/g, "/");
-    isMainEntry = currentFilePath.endsWith(stripDrive(realInvoked));
-  } catch { /* ignore: not the main entry */ }
-}
-if (isMainEntry) {
+const invokedPath = process.argv[1]?.replace(/\\/g, "/");
+if (invokedPath && currentFilePath.endsWith(invokedPath.replace(/^[A-Za-z]:/, ""))) {
   startDashboardWithFallback();
 }
