@@ -1,7 +1,7 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
   "title": "Antigravity System One Config",
-  "description": "Configuration schema for agy-smart TypeSafe Jev skill router",
+  "description": "Configuration schema for agy-smart TypeSafe Jev SDLC harness & skill router",
   "type": "object",
   "properties": {
     "threshold": {
@@ -39,6 +39,44 @@
         "maximum": 2.0
       },
       "default": {}
+    },
+    "compressThreshold": {
+      "type": "integer",
+      "description": "Minimum prompt length (chars) before auto-pruning triggers",
+      "default": 200,
+      "minimum": 1
+    },
+    "autoCompress": {
+      "type": "boolean",
+      "description": "Automatically prune boilerplate logs and internal stack frames",
+      "default": true
+    },
+    "autoModel": {
+      "type": "boolean",
+      "description": "Opt-in intelligent model routing by Jev reasoning effort tier",
+      "default": false
+    },
+    "modelRouting": {
+      "type": "object",
+      "description": "Mapping of effort tiers to target model IDs",
+      "properties": {
+        "low": { "type": "string", "default": "gemini-3-8-flash" },
+        "medium": { "type": "string", "default": "gemini-3-1-pro" },
+        "high": { "type": "string", "default": "claude-opus-4-6" }
+      }
+    },
+    "profile": {
+      "type": "string",
+      "enum": ["default", "vibe", "prod"],
+      "description": "Google SDLC operational mode: vibe (fast exploration) or prod (strict verification)",
+      "default": "default"
+    },
+    "cacheTtlMs": {
+      "type": "integer",
+      "description": "Opt-in TTL routing cache in milliseconds (0 = disabled)",
+      "default": 0,
+      "minimum": 0,
+      "maximum": 86400000
     }
   },
   "additionalProperties": true

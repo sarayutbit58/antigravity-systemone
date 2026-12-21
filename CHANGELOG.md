@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [1.5.0] - 2026-12-21
+
+### Added
+- **Intelligent Model Routing (`--auto-model`, Google SDLC)**: Added opt-in `autoModel` and `modelRouting: { low, medium, high }` mapping Jev's effort score to target models while preserving explicit `--model`/`/model` flags.
+- **Vibe vs. Production Profiles (`--profile vibe|prod`)**: Added non-mutating `resolveProfile()` presets separating fast exploration from strict verification/security routing.
+- **Harness Health Audit (`--doctor` / `--status`)**: Audits Node version, `TYPESAFE_API_KEY`, `AGENTS.md`, config validity, placeholder skill descriptions, PreInvocation hook registration, and dashboard reachability.
+- **Golden-Set Routing Eval Runner (`--eval`)**: Added zero-dependency rubric evaluator (`scoreEvalCase`, `summarizeEval`, `evalset.example.json`) scoring skill Precision, Recall, F1, Effort Accuracy, General FP Rate, and p95 Latency.
+- **Opt-In TTL Routing Cache (`cacheTtlMs`, `--no-cache`)**: SHA256-keyed local cache (`router-cache.json`) for sub-10ms repeat routing when enabled (`0` = off by default).
+- **Dashboard OpEx, Audit Filtering, Export & Offline CSS**: Added `modelRoutingCostSavedUsd` vs. frontier baseline, `errorCount` badge, Audit Log search + status filter, `raw -> weighted` probabilities in Live Bench, `GET /api/export?format=json|csv`, archive rotation (>500 rows → `telemetry-archive-YYYY-MM.jsonl`), extended Settings modal (`autoCompress`, `autoModel`, `cacheTtlMs`, `profile`), and inline offline CSS fallback.
+
+---
+
 ## [1.4.0] - 2026-12-21
 
 ### Added

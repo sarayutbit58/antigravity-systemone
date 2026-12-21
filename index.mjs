@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 import { spawn } from "node:child_process";
+import * as crypto from "node:crypto";
 import * as fs from "node:fs";
+import * as http from "node:http";
 import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -59,6 +61,14 @@ export function atomicWriteJson(targetPath, data) {
   }
 }
 
+export const DEFAULT_MODEL_ROUTING = {
+  low: "gemini-3-8-flash",
+  medium: "gemini-3-1-pro",
+  high: "claude-opus-4-6",
+};
+
+export const PROD_GUARDRAIL_SKILLS = ["systematic-debugging", "tdd", "security-audit"];
+
 export const DEFAULTS = {
   threshold: 0.5,
   timeoutMs: 2000,
@@ -67,15 +77,27 @@ export const DEFAULTS = {
   skillWeights: {},
   compressThreshold: 200,
   autoCompress: true,
+  autoModel: false,
+  modelRouting: { ...DEFAULT_MODEL_ROUTING },
+  profile: "default",
+  cacheTtlMs: 0,
 };
 
-/** @returns {{ threshold: number, timeoutMs: number, maxSkills: number, verbose: boolean, skillWeights: Record<string, number>, compressThreshold: number, autoCompress: boolean }} */
+/** @returns {typeof DEFAULTS} */
 export function loadConfig() {
   const configPath = getConfigPath();
   let file = {};
   if (fs.existsSync(configPath)) {
     try { file = JSON.parse(fs.readFileSync(configPath, "utf8")); } catch { /* ignore */ }
   }
+
+  const fileRouting = (file.modelRouting && typeof file.modelRouting === "object" && !Array.isArray(file.modelRouting))
+    ? file.modelRouting
+    : {};
+  const profileRaw = (process.env.AGY_SMART_PROFILE || file.profile || DEFAULTS.profile).toLowerCase();
+  const profile = ["vibe", "prod", "default"].includes(profileRaw) ? profileRaw : "default";
+  const cacheEnv = process.env.AGY_SMART_CACHE_TTL_MS != null ? Number(process.env.AGY_SMART_CACHE_TTL_MS) : undefined;
+  const cacheFile = typeof file.cacheTtlMs === "number" && Number.isFinite(file.cacheTtlMs) ? file.cacheTtlMs : undefined;
 
   // ponytail: env vars override file values; file values override defaults
   return {
@@ -86,6 +108,14 @@ export function loadConfig() {
     skillWeights: typeof file.skillWeights === "object" && file.skillWeights !== null ? file.skillWeights : DEFAULTS.skillWeights,
     compressThreshold: num(process.env.AGY_SMART_COMPRESS_THRESHOLD) ?? (typeof file.compressThreshold === "number" && Number.isFinite(file.compressThreshold) ? file.compressThreshold : undefined) ?? DEFAULTS.compressThreshold,
     autoCompress: bool(process.env.AGY_SMART_AUTO_COMPRESS) ?? (typeof file.autoCompress === "boolean" ? file.autoCompress : undefined) ?? DEFAULTS.autoCompress,
+    autoModel: bool(process.env.AGY_SMART_AUTO_MODEL) ?? (typeof file.autoModel === "boolean" ? file.autoModel : undefined) ?? DEFAULTS.autoModel,
+    modelRouting: {
+      low: typeof fileRouting.low === "string" && fileRouting.low.trim() ? fileRouting.low.trim() : DEFAULT_MODEL_ROUTING.low,
+      medium: typeof fileRouting.medium === "string" && fileRouting.medium.trim() ? fileRouting.medium.trim() : DEFAULT_MODEL_ROUTING.medium,
+      high: typeof fileRouting.high === "string" && fileRouting.high.trim() ? fileRouting.high.trim() : DEFAULT_MODEL_ROUTING.high,
+    },
+    profile,
+    cacheTtlMs: Number.isFinite(cacheEnv) ? Math.max(0, Math.round(cacheEnv)) : (cacheFile !== undefined ? Math.max(0, Math.round(cacheFile)) : DEFAULTS.cacheTtlMs),
   };
 }
 
@@ -138,9 +168,89 @@ export function saveConfig(updates = {}) {
     autoCompress: typeof updates.autoCompress === "boolean"
       ? updates.autoCompress
       : (typeof file.autoCompress === "boolean" ? file.autoCompress : DEFAULTS.autoCompress),
+    autoModel: typeof updates.autoModel === "boolean"
+      ? updates.autoModel
+      : (typeof file.autoModel === "boolean" ? file.autoModel : DEFAULTS.autoModel),
+    modelRouting: {
+      low: typeof updates.modelRouting?.low === "string" && updates.modelRouting.low.trim()
+        ? updates.modelRouting.low.trim()
+        : (typeof file.modelRouting?.low === "string" && file.modelRouting.low.trim() ? file.modelRouting.low.trim() : DEFAULT_MODEL_ROUTING.low),
+      medium: typeof updates.modelRouting?.medium === "string" && updates.modelRouting.medium.trim()
+        ? updates.modelRouting.medium.trim()
+        : (typeof file.modelRouting?.medium === "string" && file.modelRouting.medium.trim() ? file.modelRouting.medium.trim() : DEFAULT_MODEL_ROUTING.medium),
+      high: typeof updates.modelRouting?.high === "string" && updates.modelRouting.high.trim()
+        ? updates.modelRouting.high.trim()
+        : (typeof file.modelRouting?.high === "string" && file.modelRouting.high.trim() ? file.modelRouting.high.trim() : DEFAULT_MODEL_ROUTING.high),
+    },
+    profile: ["vibe", "prod", "default"].includes(String(updates.profile || "").toLowerCase())
+      ? String(updates.profile).toLowerCase()
+      : (["vibe", "prod", "default"].includes(String(file.profile || "").toLowerCase()) ? String(file.profile).toLowerCase() : DEFAULTS.profile),
+    cacheTtlMs: typeof updates.cacheTtlMs === "number" && Number.isFinite(updates.cacheTtlMs)
+      ? Math.max(0, Math.min(Math.round(Number(updates.cacheTtlMs)), 86_400_000))
+      : (typeof file.cacheTtlMs === "number" && Number.isFinite(file.cacheTtlMs) ? Math.max(0, Math.round(file.cacheTtlMs)) : DEFAULTS.cacheTtlMs),
   };
   atomicWriteJson(configPath, merged);
   return merged;
+}
+
+/**
+ * Resolve effective routing configuration for Google SDLC mode profiles (`vibe` vs `prod`).
+ * Never mutates the passed config object or persisted file.
+ * @param {"vibe" | "prod" | "default" | string} profile
+ * @param {object} cfg
+ */
+export function resolveProfile(profile, cfg = DEFAULTS) {
+  const name = String(profile || cfg.profile || "default").toLowerCase();
+  const baseRouting = { ...DEFAULT_MODEL_ROUTING, ...(cfg.modelRouting || {}) };
+  if (name === "vibe") {
+    return {
+      ...cfg,
+      profile: "vibe",
+      threshold: Math.min(cfg.threshold ?? DEFAULTS.threshold, 0.45),
+      modelRouting: { ...baseRouting, medium: baseRouting.low },
+      preserveQualitySkills: false,
+    };
+  }
+  if (name === "prod") {
+    return {
+      ...cfg,
+      profile: "prod",
+      threshold: Math.max(cfg.threshold ?? DEFAULTS.threshold, 0.55),
+      modelRouting: baseRouting,
+      preserveQualitySkills: true,
+    };
+  }
+  return {
+    ...cfg,
+    profile: "default",
+    modelRouting: baseRouting,
+    preserveQualitySkills: false,
+  };
+}
+
+/**
+ * Map effort tier to target model ID using configured `modelRouting`.
+ * @param {"low" | "medium" | "high"} effort
+ * @param {object} [cfg]
+ */
+export function resolveRoutedModel(effort, cfg = DEFAULTS) {
+  const routing = { ...DEFAULT_MODEL_ROUTING, ...(cfg?.modelRouting || {}) };
+  return routing[effort] || routing.medium || DEFAULT_MODEL_ROUTING.medium;
+}
+
+/**
+ * Inject `--model <model>` only when the user did not explicitly specify a model flag or slash command.
+ * @param {string[]} agyArgs
+ * @param {string} routedModel
+ * @param {string} [rawPrompt=""]
+ */
+export function injectModelArg(agyArgs, routedModel, rawPrompt = "") {
+  if (!routedModel) return [...agyArgs];
+  if (/^\s*\/(?:model|mode|m)\s+[^\s]+/i.test(rawPrompt || "")) return [...agyArgs];
+  for (const a of agyArgs) {
+    if (a === "--model" || a === "-m" || a.startsWith("--model=")) return [...agyArgs];
+  }
+  return [...agyArgs, "--model", routedModel];
 }
 
 /**
@@ -334,15 +444,28 @@ export function enrichShortPrompt(prompt, prevContext = "") {
  */
 export function parseFlags(argv) {
   let verbose = false, dryRun = false, dashboard = false, compress = false;
+  let autoModel = false, noCache = false, doctor = false, evalPath = null, profile = null;
   const agyArgs = [];
-  for (const arg of argv) {
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
     if (arg === "--verbose") { verbose = true; continue; }
     if (arg === "--dry-run")  { dryRun  = true; continue; }
     if (arg === "--dashboard" || arg === "dashboard") { dashboard = true; continue; }
     if (arg === "--compress") { compress = true; continue; }
+    if (arg === "--auto-model") { autoModel = true; continue; }
+    if (arg === "--no-cache") { noCache = true; continue; }
+    if (arg === "--doctor" || arg === "--status") { doctor = true; continue; }
+    if (arg.startsWith("--profile=")) { profile = arg.slice(10).trim().toLowerCase(); continue; }
+    if (arg === "--profile" && i + 1 < argv.length) { profile = argv[++i].trim().toLowerCase(); continue; }
+    if (arg.startsWith("--eval=")) { evalPath = arg.slice(7).trim(); continue; }
+    if (arg === "--eval") {
+      if (i + 1 < argv.length && !argv[i + 1].startsWith("-")) evalPath = argv[++i];
+      else evalPath = "evalset.example.json";
+      continue;
+    }
     agyArgs.push(arg);
   }
-  return { verbose, dryRun, dashboard, compress, agyArgs };
+  return { verbose, dryRun, dashboard, compress, autoModel, noCache, doctor, evalPath, profile, agyArgs };
 }
 
 /**
@@ -366,6 +489,10 @@ const AGY_BOOLEAN_FLAGS = new Set([
   "--dry-run", "-n",
   "--dashboard",
   "--compress",
+  "--auto-model",
+  "--no-cache",
+  "--doctor",
+  "--status",
   "--help", "-h",
   "--version",
   "--quiet", "-q",
@@ -377,6 +504,8 @@ const AGY_BOOLEAN_FLAGS = new Set([
 const KNOWN_VALUED_FLAGS = new Set([
   "--model", "-m",
   "--effort",
+  "--profile",
+  "--eval",
   "--timeout",
   "--threshold",
   "--max-skills",
@@ -642,14 +771,59 @@ export function scanSkills(workspaceRoot = process.cwd()) {
   return Array.from(map.values());
 }
 
-// ─── Jev Router (Noul per-Skill, live query every run) ──────────────────────
+// ─── TTL Routing Cache (opt-in via cacheTtlMs > 0) ──────────────────────────
+export function getRouterCachePath() {
+  return path.join(getAgySmartHome(), "router-cache.json");
+}
+
+export function getCacheKey(prompt, skills, config) {
+  const skillsHash = crypto.createHash("sha256")
+    .update(skills.map((s) => `${s.name}:${s.description || ""}`).join("|"))
+    .digest("hex")
+    .slice(0, 16);
+  const weightsHash = crypto.createHash("sha256")
+    .update(JSON.stringify(Object.entries(config?.skillWeights || {}).sort()))
+    .digest("hex")
+    .slice(0, 16);
+  return crypto.createHash("sha256")
+    .update(`${prompt}|${skillsHash}|${config?.threshold}|${config?.maxSkills}|${weightsHash}|${config?.profile || "default"}`)
+    .digest("hex");
+}
+
+function readRouterCache(key, ttlMs) {
+  if (!ttlMs || ttlMs <= 0) return null;
+  const cachePath = getRouterCachePath();
+  if (!fs.existsSync(cachePath)) return null;
+  try {
+    const store = JSON.parse(fs.readFileSync(cachePath, "utf8"));
+    const hit = store?.[key];
+    if (hit && typeof hit.ts === "number" && (Date.now() - hit.ts) <= ttlMs && hit.result) {
+      return hit.result;
+    }
+  } catch { /* ignore */ }
+  return null;
+}
+
+function writeRouterCache(key, result) {
+  const cachePath = getRouterCachePath();
+  let store = {};
+  if (fs.existsSync(cachePath)) {
+    try { store = JSON.parse(fs.readFileSync(cachePath, "utf8")) || {}; } catch { store = {}; }
+  }
+  store[key] = { ts: Date.now(), result };
+  // ponytail: cap cache at 200 newest entries to bound disk usage
+  const entries = Object.entries(store).sort((a, b) => (b[1]?.ts || 0) - (a[1]?.ts || 0)).slice(0, 200);
+  try { atomicWriteJson(cachePath, Object.fromEntries(entries)); } catch { /* ignore */ }
+}
+
+// ─── Jev Router (Noul per-Skill, live query or opt-in TTL cache) ────────────
 /**
  * @param {string} userPrompt
  * @param {SkillInfo[]} skills
- * @param {{ threshold: number, timeoutMs: number, maxSkills: number, skillWeights?: Record<string, number> }} config
+ * @param {{ threshold: number, timeoutMs: number, maxSkills: number, skillWeights?: Record<string, number>, cacheTtlMs?: number, noCache?: boolean, preserveQualitySkills?: boolean, profile?: string }} config
  * @param {string} [apiKey]
  * @param {string} [prevContext]
- * @returns {Promise<{ matchedSkills: string[], probabilities: Record<string, number>, latencyMs: number, error?: string }>}
+ * @returns {Promise<{ matchedSkills: string[], probabilities: Record<string, number>, rawProbabilities?: Record<string, number>, latencyMs: number, cacheHit?: boolean, error?: string }>}
  */
 export async function queryJevRouter(userPrompt, skills, config, apiKey = process.env.TYPESAFE_API_KEY || "", prevContext = "") {
   const t0 = Date.now();
@@ -660,6 +834,15 @@ export async function queryJevRouter(userPrompt, skills, config, apiKey = proces
 
   // ponytail: if userPrompt is short, prepend previous topic context for multi-turn coherence
   const enrichedPrompt = enrichShortPrompt(userPrompt, prevContext);
+
+  const ttlMs = config?.noCache ? 0 : (Number(config?.cacheTtlMs) || 0);
+  const cacheKey = ttlMs > 0 ? getCacheKey(enrichedPrompt, skills, config) : "";
+  if (cacheKey) {
+    const cached = readRouterCache(cacheKey, ttlMs);
+    if (cached) {
+      return { ...cached, latencyMs: Date.now() - t0, cacheHit: true };
+    }
+  }
 
   // ponytail: build one Noul question per skill. Jev runs them in parallel inside a single request.
   // Note: Question IDs are for code and not sent to the model, so we explicitly name the skill in instructions.
@@ -715,7 +898,18 @@ export async function queryJevRouter(userPrompt, skills, config, apiKey = proces
     candidates.sort((a, b) => b.prob - a.prob);
     const matchedSkills = candidates.slice(0, config.maxSkills).map((c) => c.name);
 
-    return { matchedSkills, probabilities, rawProbabilities, latencyMs };
+    // In `prod` profile, retain core verification/security skills when mildly relevant (>= 0.35 raw)
+    if (config.preserveQualitySkills) {
+      for (const gs of PROD_GUARDRAIL_SKILLS) {
+        if (!matchedSkills.includes(gs) && (rawProbabilities[gs] ?? 0) >= 0.35 && matchedSkills.length < Math.max(config.maxSkills, PROD_GUARDRAIL_SKILLS.length + 2)) {
+          matchedSkills.push(gs);
+        }
+      }
+    }
+
+    const out = { matchedSkills, probabilities, rawProbabilities, latencyMs };
+    if (cacheKey) writeRouterCache(cacheKey, out);
+    return out;
   } catch (err) {
     clearTimeout(timer);
     return empty(err.name === "AbortError" ? `Timeout (>${config.timeoutMs}ms)` : err.message);
@@ -1382,9 +1576,151 @@ export function ensureHookRegistered() {
   return false;
 }
 
+// ─── Google SDLC Harness Diagnostics (--doctor / --status) ──────────────────
+export async function runDoctor(options = {}) {
+  const port = Number(options.port || process.env.AGY_DASHBOARD_PORT) || 3737;
+  const nodeOk = (() => {
+    const [maj, min] = process.versions.node.split(".").map(Number);
+    return maj > 20 || (maj === 20 && min >= 6);
+  })();
+  const apiKeySet = Boolean(process.env.TYPESAFE_API_KEY);
+  const agentsPaths = [
+    path.join(process.cwd(), "AGENTS.md"),
+    path.join(os.homedir(), "AGENTS.md"),
+  ];
+  const agentsFound = agentsPaths.find((p) => fs.existsSync(p)) || null;
+  const configPath = getConfigPath();
+  let configValid = true;
+  let configErr = "";
+  let cfg = DEFAULTS;
+  if (fs.existsSync(configPath)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(configPath, "utf8"));
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("Config root must be an object");
+      cfg = loadConfig();
+    } catch (e) { configValid = false; configErr = e.message; }
+  } else {
+    cfg = loadConfig();
+  }
+  const skills = scanSkills();
+  const noisySkills = skills.filter((s) => !s.description || s.description === "No description." || /^(one sentence|what this skill does|todo)/i.test(s.description)).map((s) => s.name);
+
+  const hooksPath = path.join(os.homedir(), ".gemini", "config", "hooks.json");
+  let hookRegistered = false;
+  if (fs.existsSync(hooksPath)) {
+    try {
+      const h = JSON.parse(fs.readFileSync(hooksPath, "utf8"));
+      hookRegistered = Boolean(h?.["agy-smart-router"]?.enabled);
+    } catch { hookRegistered = false; }
+  }
+
+  const dashReachable = await new Promise((resolve) => {
+    const req = http.get(`http://127.0.0.1:${port}/api/metrics`, { timeout: 800 }, (res) => {
+      res.resume();
+      resolve(res.statusCode === 200);
+    });
+    req.on("error", () => resolve(false));
+    req.on("timeout", () => { req.destroy(); resolve(false); });
+  });
+
+  const checks = [
+    { name: "Node.js >= 20.6.0", ok: nodeOk, detail: `v${process.versions.node}` },
+    { name: "TYPESAFE_API_KEY", ok: apiKeySet, detail: apiKeySet ? "configured" : "missing (fallback mode)" },
+    { name: "AGENTS.md harness", ok: Boolean(agentsFound), detail: agentsFound || "not found in cwd or home" },
+    { name: "Config JSON validity", ok: configValid, detail: configValid ? `${configPath} (profile=${cfg.profile}, threshold=${cfg.threshold}, autoModel=${cfg.autoModel}, cacheTtlMs=${cfg.cacheTtlMs})` : configErr },
+    { name: "Skills catalog", ok: skills.length > 0 && noisySkills.length === 0, detail: `${skills.length} skills${noisySkills.length ? `, ${noisySkills.length} placeholder: ${noisySkills.join(", ")}` : ", descriptions clean"}` },
+    { name: "PreInvocation hook", ok: hookRegistered, detail: hookRegistered ? `${hooksPath} (enabled)` : "not registered yet" },
+    { name: "Dashboard server", ok: dashReachable, detail: dashReachable ? `http://127.0.0.1:${port} (reachable)` : `http://127.0.0.1:${port} (not running)` },
+  ];
+
+  console.log("\x1b[36m🩺 agy-smart Harness Doctor (Google SDLC Audit)\x1b[0m\n");
+  for (const c of checks) {
+    const icon = c.ok ? "\x1b[32m✓\x1b[0m" : "\x1b[33m!\x1b[0m";
+    console.log(`  ${icon} ${c.name.padEnd(22)} ${c.detail}`);
+  }
+  return { checks, healthy: checks.slice(0, 4).every((c) => c.ok) };
+}
+
+// ─── Google SDLC Golden-Set Routing Eval Runner (--eval) ────────────────────
+export function scoreEvalCase(item, result, effortResult) {
+  const expected = new Set(Array.isArray(item.expectedSkills) ? item.expectedSkills : []);
+  const actual = new Set(Array.isArray(result?.matchedSkills) ? result.matchedSkills : []);
+  let tp = 0;
+  for (const s of actual) if (expected.has(s)) tp++;
+  const precision = actual.size > 0 ? tp / actual.size : (expected.size === 0 ? 1 : 0);
+  const recall = expected.size > 0 ? tp / expected.size : (actual.size === 0 ? 1 : 0);
+  const f1 = (precision + recall) > 0 ? (2 * precision * recall) / (precision + recall) : 0;
+  const effortOk = item.expectedEffort ? (effortResult?.effort === item.expectedEffort) : true;
+  const generalFp = expected.size === 0 && actual.size > 0 ? 1 : 0;
+  return {
+    id: item.id || item.prompt,
+    prompt: item.prompt,
+    expectedSkills: [...expected],
+    actualSkills: [...actual],
+    expectedEffort: item.expectedEffort || null,
+    actualEffort: effortResult?.effort || null,
+    precision,
+    recall,
+    f1,
+    effortOk,
+    generalFp,
+    latencyMs: result?.latencyMs ?? 0,
+    error: result?.error || null,
+  };
+}
+
+export function summarizeEval(cases, { minF1 = 0.5, minEffortAccuracy = 0.6 } = {}) {
+  const n = cases.length || 1;
+  const avgPrecision = cases.reduce((a, c) => a + c.precision, 0) / n;
+  const avgRecall = cases.reduce((a, c) => a + c.recall, 0) / n;
+  const avgF1 = cases.reduce((a, c) => a + c.f1, 0) / n;
+  const effortCases = cases.filter((c) => c.expectedEffort);
+  const effortAccuracy = effortCases.length ? effortCases.filter((c) => c.effortOk).length / effortCases.length : 1;
+  const generalCases = cases.filter((c) => c.expectedSkills.length === 0);
+  const generalFpRate = generalCases.length ? generalCases.reduce((a, c) => a + c.generalFp, 0) / generalCases.length : 0;
+  const lats = cases.map((c) => c.latencyMs || 0).sort((a, b) => a - b);
+  const p95LatencyMs = lats.length ? lats[Math.min(lats.length - 1, Math.floor(lats.length * 0.95))] : 0;
+  const passed = avgF1 >= minF1 && effortAccuracy >= minEffortAccuracy;
+  return { total: cases.length, avgPrecision, avgRecall, avgF1, effortAccuracy, generalFpRate, p95LatencyMs, passed };
+}
+
+export async function runEval(evalPath, cfg = loadConfig(), options = {}) {
+  const currentDir = path.dirname(fileURLToPath(import.meta.url));
+  const resolved = path.isAbsolute(evalPath)
+    ? evalPath
+    : (fs.existsSync(evalPath) ? path.resolve(evalPath) : path.join(currentDir, evalPath));
+  const spec = JSON.parse(fs.readFileSync(resolved, "utf8"));
+  const items = Array.isArray(spec) ? spec : (Array.isArray(spec.cases) ? spec.cases : []);
+  const skills = options.skills || scanSkills();
+  const routeFn = options.routeFn || ((p) => queryJevRouter(p, skills, { ...cfg, noCache: true }));
+  const effortFn = options.effortFn || ((p) => inferEffortLevel(p, { timeoutMs: cfg.timeoutMs }));
+
+  const results = [];
+  for (const item of items) {
+    const [r, e] = await Promise.all([routeFn(item.prompt), effortFn(item.prompt)]);
+    results.push(scoreEvalCase(item, r, e));
+  }
+  const summary = summarizeEval(results, {
+    minF1: options.minF1 ?? spec.minF1 ?? 0.5,
+    minEffortAccuracy: options.minEffortAccuracy ?? spec.minEffortAccuracy ?? 0.6,
+  });
+
+  if (!options.silent) {
+    console.log(`\x1b[36m🧪 agy-smart Eval Rubric (${results.length} cases from ${path.basename(resolved)})\x1b[0m\n`);
+    for (const c of results) {
+      const icon = c.f1 >= 0.5 && c.effortOk ? "\x1b[32m✓\x1b[0m" : "\x1b[31m✗\x1b[0m";
+      console.log(`  ${icon} ${String(c.id).padEnd(18)} F1=${(c.f1 * 100).toFixed(0).padStart(3)}% | Effort=${c.actualEffort || "-"}${c.expectedEffort ? ` (exp ${c.expectedEffort})` : ""} | ${c.latencyMs}ms`);
+    }
+    console.log(`\n  Precision: ${(summary.avgPrecision * 100).toFixed(1)}% | Recall: ${(summary.avgRecall * 100).toFixed(1)}% | F1: ${(summary.avgF1 * 100).toFixed(1)}%`);
+    console.log(`  Effort Acc: ${(summary.effortAccuracy * 100).toFixed(1)}% | General FP Rate: ${(summary.generalFpRate * 100).toFixed(1)}% | p95 Latency: ${summary.p95LatencyMs}ms`);
+    console.log(`  Result: ${summary.passed ? "\x1b[32mPASS\x1b[0m" : "\x1b[31mFAIL\x1b[0m"}`);
+  }
+  return { cases: results, summary };
+}
+
 // ─── CLI entrypoint ─────────────────────────────────────────────────────────
 async function run() {
-  const { verbose: flagVerbose, dryRun, dashboard, compress: flagCompress, agyArgs } = parseFlags(process.argv.slice(2));
+  const { verbose: flagVerbose, dryRun, dashboard, compress: flagCompress, autoModel: flagAutoModel, noCache, doctor, evalPath, profile: flagProfile, agyArgs } = parseFlags(process.argv.slice(2));
 
   // If dashboard flag is requested, launch web server
   if (dashboard) {
@@ -1393,14 +1729,28 @@ async function run() {
     return;
   }
 
+  if (doctor) {
+    await runDoctor();
+    return;
+  }
+
+  const baseCfg = loadConfig();
+  const cfg = resolveProfile(flagProfile || baseCfg.profile, { ...baseCfg, noCache });
+
+  if (evalPath) {
+    const { summary } = await runEval(evalPath, cfg);
+    process.exitCode = summary.passed ? 0 : 1;
+    return;
+  }
+
   // Ensure PreInvocation lifecycle hook is active for interactive sessions
   ensureHookRegistered();
 
-  const cfg = loadConfig();
   const isVerbose = flagVerbose || cfg.verbose;
   const rawPrompt = extractRawUserPrompt(agyArgs);
   const prompt = extractUserPrompt(agyArgs);
   const explicitModel = extractModel(agyArgs, rawPrompt, "");
+  const useAutoModel = Boolean(flagAutoModel || cfg.autoModel);
   let effectiveAgyArgs = [...agyArgs];
 
   let cleanupHook = null;
@@ -1457,13 +1807,18 @@ async function run() {
       queryJevRouter(prunedPromptText, skills, cfg, undefined, prevPrompt),
     ]);
     effectiveAgyArgs = injectEffortArg(effectiveAgyArgs, effortResult.effort);
-    console.log(`\x1b[35m🎯 [Jev System 1] Reasoning effort: ${effortResult.effort.toUpperCase()} (score: ${effortResult.score.toFixed(2)}, conf: ${(effortResult.confidence * 100).toFixed(0)}%)\x1b[0m`);
+    const routedModel = (useAutoModel && !explicitModel) ? resolveRoutedModel(effortResult.effort, cfg) : "";
+    if (routedModel) {
+      effectiveAgyArgs = injectModelArg(effectiveAgyArgs, routedModel, rawPrompt);
+    }
+    const cacheTag = result.cacheHit ? " [CACHE]" : "";
+    console.log(`\x1b[35m🎯 [Jev System 1] Reasoning effort: ${effortResult.effort.toUpperCase()} (score: ${effortResult.score.toFixed(2)}, conf: ${(effortResult.confidence * 100).toFixed(0)}%)${routedModel ? ` -> model: ${routedModel}` : ""}${cacheTag}\x1b[0m`);
 
     // Save telemetry log for dashboard (skip on --dry-run)
     if (!dryRun) {
       try {
         const { saveTelemetry, detectActiveModelRealtime } = await import("./dashboard.mjs");
-        const detectedModel = explicitModel || detectActiveModelRealtime() || "unknown";
+        const detectedModel = explicitModel || routedModel || detectActiveModelRealtime() || "unknown";
         const skillTokensSaved = computeSavings(skills, result);
         const compSaved = compressionMetrics ? compressionMetrics.compressionTokensSaved : 0;
         const combinedTokensSaved = skillTokensSaved + compSaved;
@@ -1475,6 +1830,9 @@ async function run() {
           stepIndex: 0,
           prompt,
           model: detectedModel,
+          routedBy: routedModel ? "auto-model" : (explicitModel ? "explicit" : "detected"),
+          profile: cfg.profile,
+          cacheHit: Boolean(result.cacheHit),
           effort: effortResult.effort,
           effortScore: effortResult.score,
           effortConfidence: effortResult.confidence,

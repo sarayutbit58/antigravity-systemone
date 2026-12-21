@@ -10,8 +10,11 @@ console.log("===================================================================
 console.log("🧪 Running Adversarial Stress Test Suite: agy-smart");
 console.log("================================================================================");
 
-const CONFIG_PATH = path.resolve("./agy-smart.config.json");
-const TELEMETRY_PATH = path.resolve("./telemetry.json");
+const __testHome = fs.mkdtempSync(path.join(os.tmpdir(), "agy-stress-home-"));
+process.env.AGY_SMART_HOME = __testHome;
+process.on("exit", () => { try { fs.rmSync(__testHome, { recursive: true, force: true }); } catch { /* ignore */ } });
+const CONFIG_PATH = path.join(__testHome, "agy-smart.config.json");
+const TELEMETRY_PATH = path.join(__testHome, "telemetry.json");
 
 // Backup original files
 const originalConfig = fs.existsSync(CONFIG_PATH) ? fs.readFileSync(CONFIG_PATH, "utf8") : null;
@@ -113,7 +116,7 @@ async function runAdversarialSuite() {
         clients.push(req);
       }
 
-      await new Promise((r) => setTimeout(r, 100));
+      await new Promise((r) => setTimeout(r, 300));
 
       const passed = handshakesReceived === clientCount && server.sseClients.size === clientCount;
       logResult(

@@ -71,9 +71,48 @@ export function saveTelemetry(entry, customPath = null) {
     return false;
   }
   entries.unshift(entry);
-  if (entries.length > 500) entries.length = 500;
+  if (entries.length > 500) {
+    const overflow = entries.splice(500);
+    const dir = path.dirname(targetPath);
+    for (const row of overflow) {
+      const d = new Date(typeof row?.timestamp === "number" ? row.timestamp : Date.now());
+      const ym = `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, "0")}`;
+      const archivePath = path.join(dir, `telemetry-archive-${ym}.jsonl`);
+      try {
+        fs.mkdirSync(dir, { recursive: true });
+        fs.appendFileSync(archivePath, JSON.stringify(row) + "\n", "utf8");
+      } catch { /* ignore archive append errors */ }
+    }
+  }
   atomicWriteJson(targetPath, entries);
   return true;
+}
+
+export function telemetryToCsv(logs) {
+  const esc = (v) => {
+    const s = String(v ?? "");
+    return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+  };
+  const header = ["id", "timestamp", "model", "profile", "effort", "status", "latencyMs", "matchedSkills", "skillTokensSaved", "compressionTokensSaved", "combinedTokensSaved", "combinedCostSavedUsd", "prompt"];
+  const rows = [header.join(",")];
+  for (const r of logs) {
+    rows.push([
+      esc(r.id),
+      esc(r.timestamp),
+      esc(r.modelName || r.model),
+      esc(r.profile || "default"),
+      esc(r.effort || ""),
+      esc(r.status),
+      esc(r.latencyMs ?? 0),
+      esc((r.matchedSkills || []).join(";")),
+      esc(r.skillTokensSaved ?? 0),
+      esc(r.compressionTokensSaved ?? 0),
+      esc(r.combinedTokensSaved ?? r.tokensSaved ?? 0),
+      esc(r.combinedCostSavedUsd ?? r.costSavedUsd ?? "0.0000"),
+      esc(r.prompt || ""),
+    ].join(","));
+  }
+  return rows.join("\n") + "\n";
 }
 
 export const MODEL_PRICING_CATALOG = {
@@ -340,6 +379,7 @@ function calculateMetrics(logs, totalSkills = 54, customBrainDir = null) {
   let totalSkillCostSaved = 0;
   let totalCompTokensSaved = 0;
   let totalCompCostSaved = 0;
+  let totalModelRoutingSaved = 0;
   let totalCompLatency = 0;
   let compLogsCount = 0;
   let sumCompRatio = 0;
@@ -347,6 +387,7 @@ function calculateMetrics(logs, totalSkills = 54, customBrainDir = null) {
   let savedPctCount = 0;
   const skillCount = {};
   const modelCount = {};
+  const frontierRate = MODEL_PRICING_CATALOG["claude-opus-4-6"].inputPerM;
 
   for (const row of normalized) {
     modelCount[row.modelName] = (modelCount[row.modelName] || 0) + 1;
@@ -363,6 +404,10 @@ function calculateMetrics(logs, totalSkills = 54, customBrainDir = null) {
     totalCompTokensSaved += row.compressionTokensSaved;
     totalSkillCostSaved += (row.skillTokensSaved / 1_000_000) * row.modelRate;
     totalCompCostSaved += (row.compressionTokensSaved / 1_000_000) * row.modelRate;
+    if (row.modelRate > 0 && row.modelRate < frontierRate) {
+      const processedTokens = Math.max(row.compressedTokens || 0, row.rawTokens || 0);
+      totalModelRoutingSaved += (processedTokens / 1_000_000) * (frontierRate - row.modelRate);
+    }
 
     if (row.compressionLatencyMs) {
       totalCompLatency += row.compressionLatencyMs;
@@ -409,6 +454,7 @@ function calculateMetrics(logs, totalSkills = 54, customBrainDir = null) {
     estimatedCostSavedUsd: totalCostSavedUsd,
     skillCostSavedUsd: totalSkillCostSaved.toFixed(4),
     compressionCostSavedUsd: totalCompCostSaved.toFixed(4),
+    modelRoutingCostSavedUsd: totalModelRoutingSaved.toFixed(4),
     combinedCostSavedUsd: totalCostSavedUsd,
     generalModeCount: generalCount,
     specializedCount,
@@ -733,6 +779,26 @@ export function createDashboardServer(options = {}) {
       const skills = getSkillsCached();
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify(skills));
+      return;
+    }
+
+    if (url.pathname === "/api/export" && req.method === "GET") {
+      const format = (url.searchParams.get("format") || "json").toLowerCase();
+      const skills = getSkillsCached();
+      const logs = getLogs().map((l) => normalizeEntry(l, skills.length));
+      if (format === "csv") {
+        res.writeHead(200, {
+          "Content-Type": "text/csv; charset=utf-8",
+          "Content-Disposition": 'attachment; filename="agy-smart-telemetry.csv"',
+        });
+        res.end(telemetryToCsv(logs));
+        return;
+      }
+      res.writeHead(200, {
+        "Content-Type": "application/json; charset=utf-8",
+        "Content-Disposition": 'attachment; filename="agy-smart-telemetry.json"',
+      });
+      res.end(JSON.stringify(logs, null, 2));
       return;
     }
 
@@ -1407,6 +1473,26 @@ function renderDashboardHtml() {
       align-items: center !important;
       min-height: 100vh !important;
     }
+    /* Offline layout fallback (keeps dashboard usable if CDN CSS fails) */
+    .container-fluid { width: 100%; margin: 0 auto; box-sizing: border-box; }
+    .row { display: flex; flex-wrap: wrap; gap: 0.75rem; }
+    .d-flex { display: flex; }
+    .flex-wrap { flex-wrap: wrap; }
+    .flex-column { flex-direction: column; }
+    .justify-content-between { justify-content: space-between; }
+    .align-items-center { align-items: center; }
+    .gap-1 { gap: 0.25rem; }
+    .gap-2 { gap: 0.5rem; }
+    .gap-3 { gap: 1rem; }
+    .mb-0 { margin-bottom: 0; }
+    .mb-1 { margin-bottom: 0.25rem; }
+    .mb-2 { margin-bottom: 0.5rem; }
+    .mb-3 { margin-bottom: 1rem; }
+    .mb-4 { margin-bottom: 1.25rem; }
+    .p-3 { padding: 1rem; }
+    .w-100 { width: 100%; }
+    .h-100 { height: 100%; }
+    .table-responsive { overflow-x: auto; }
     body.pip-mode #fullDashboardContainer {
       display: none !important;
     }
@@ -1524,6 +1610,35 @@ function renderDashboardHtml() {
               <label class="form-check-label small" for="cfgVerbose">Verbose CLI Console Output</label>
             </div>
 
+            <!-- Auto-Compress Toggle -->
+            <div class="form-check form-switch mb-2">
+              <input class="form-check-input" type="checkbox" role="switch" id="cfgAutoCompress">
+              <label class="form-check-label small" for="cfgAutoCompress">Auto-Compress Prompts</label>
+            </div>
+
+            <!-- Auto-Model Routing Toggle (Google SDLC) -->
+            <div class="form-check form-switch mb-3">
+              <input class="form-check-input" type="checkbox" role="switch" id="cfgAutoModel">
+              <label class="form-check-label small" for="cfgAutoModel">Auto-Model Routing by Effort</label>
+            </div>
+
+            <!-- Cache TTL & Profile -->
+            <div class="row g-2 mb-2">
+              <div class="col-6">
+                <label for="cfgCacheTtlMs" class="form-label small text-secondary fw-bold mb-1">CACHE TTL (MS)</label>
+                <input type="number" class="form-control bg-black border-secondary text-light mono" id="cfgCacheTtlMs" min="0" max="86400000" step="1000" value="0">
+                <small class="text-secondary">0 = always live</small>
+              </div>
+              <div class="col-6">
+                <label for="cfgProfile" class="form-label small text-secondary fw-bold mb-1">SDLC PROFILE</label>
+                <select id="cfgProfile" class="form-select bg-black border-secondary text-light mono">
+                  <option value="default">default</option>
+                  <option value="vibe">vibe (fast)</option>
+                  <option value="prod">prod (strict)</option>
+                </select>
+              </div>
+            </div>
+
             <div id="cfgAlertBox" class="alert alert-success py-2 px-3 small mt-3" style="display:none;"></div>
           </div>
           <div class="modal-footer border-secondary-subtle">
@@ -1633,6 +1748,7 @@ function renderDashboardHtml() {
             <div class="d-flex justify-content-between x-small text-secondary mb-1">
               <span>Skills: <span id="skillCostBreakdown" class="mono text-light">$0.0000</span></span>
               <span>Pruned: <span id="compCostBreakdown" class="mono text-success">$0.0000</span></span>
+              <span>Routed: <span id="modelRoutingCostBreakdown" class="mono text-info">$0.0000</span></span>
             </div>
             <div class="d-flex justify-content-between align-items-center gap-1">
               <small class="text-secondary x-small text-truncate">Price Simulator:</small>
@@ -1660,6 +1776,10 @@ function renderDashboardHtml() {
               <div class="border-start border-secondary ps-3">
                 <small class="text-secondary d-block">General Mode (0 Skills)</small>
                 <span id="statGeneral" class="fs-4 fw-bold mono text-success">0</span>
+              </div>
+              <div class="border-start border-secondary ps-3">
+                <small class="text-secondary d-block">Errors</small>
+                <span id="statErrors" class="fs-4 fw-bold mono" style="color:var(--coral);">0</span>
               </div>
             </div>
           </div>
@@ -1829,9 +1949,20 @@ function renderDashboardHtml() {
 
     <!-- Row 3: Telemetry Log Table -->
     <div class="card mb-4">
-      <div class="card-header d-flex justify-content-between align-items-center">
+      <div class="card-header d-flex flex-wrap justify-content-between align-items-center gap-2">
         <span>📜 Real-Time Audit & Telemetry Log</span>
-        <button class="btn btn-sm btn-outline-danger" onclick="clearTelemetry()">Clear Logs</button>
+        <div class="d-flex flex-wrap gap-2 align-items-center">
+          <input type="text" id="auditSearchInput" class="form-control form-control-sm mono" placeholder="Search logs..." style="width: 170px;" oninput="renderAuditTable()">
+          <select id="auditStatusFilter" class="form-select form-select-sm mono" style="width: 130px;" onchange="renderAuditTable()">
+            <option value="all">All Status</option>
+            <option value="specialized">Specialized</option>
+            <option value="general_mode">General</option>
+            <option value="error">Error</option>
+          </select>
+          <a class="btn btn-sm btn-outline-info" href="/api/export?format=csv" download="agy-smart-telemetry.csv">CSV</a>
+          <a class="btn btn-sm btn-outline-secondary" href="/api/export?format=json" download="agy-smart-telemetry.json">JSON</a>
+          <button class="btn btn-sm btn-outline-danger" onclick="clearTelemetry()">Clear Logs</button>
+        </div>
       </div>
       <div class="table-responsive">
         <table class="table table-hover mb-0 align-middle">
@@ -2034,6 +2165,18 @@ function renderDashboardHtml() {
       if (document.getElementById('cfgVerbose')) {
         document.getElementById('cfgVerbose').checked = Boolean(cfg.verbose);
       }
+      if (document.getElementById('cfgAutoCompress')) {
+        document.getElementById('cfgAutoCompress').checked = cfg.autoCompress !== false;
+      }
+      if (document.getElementById('cfgAutoModel')) {
+        document.getElementById('cfgAutoModel').checked = Boolean(cfg.autoModel);
+      }
+      if (document.getElementById('cfgCacheTtlMs') && cfg.cacheTtlMs !== undefined) {
+        document.getElementById('cfgCacheTtlMs').value = cfg.cacheTtlMs;
+      }
+      if (document.getElementById('cfgProfile') && cfg.profile) {
+        document.getElementById('cfgProfile').value = cfg.profile;
+      }
     }
 
     function applyPreset(threshold, maxSkills, timeoutMs) {
@@ -2056,7 +2199,11 @@ function renderDashboardHtml() {
           maxSkills: parseInt(document.getElementById('cfgMaxSkills').value, 10),
           timeoutMs: parseInt(document.getElementById('cfgTimeoutMs').value, 10),
           compressThreshold: parseInt(document.getElementById('cfgCompressThreshold')?.value || 200, 10),
-          verbose: document.getElementById('cfgVerbose').checked
+          verbose: document.getElementById('cfgVerbose').checked,
+          autoCompress: Boolean(document.getElementById('cfgAutoCompress')?.checked),
+          autoModel: Boolean(document.getElementById('cfgAutoModel')?.checked),
+          cacheTtlMs: parseInt(document.getElementById('cfgCacheTtlMs')?.value || 0, 10),
+          profile: document.getElementById('cfgProfile')?.value || 'default'
         };
         const res = await fetch('/api/config', {
           method: 'POST',
@@ -2441,6 +2588,10 @@ function renderDashboardHtml() {
       if (skillCostEl) skillCostEl.textContent = '$' + (data.skillCostSavedUsd || data.estimatedCostSavedUsd || '0.0000');
       const compCostBreakdownEl = document.getElementById('compCostBreakdown');
       if (compCostBreakdownEl) compCostBreakdownEl.textContent = '$' + (data.compressionCostSavedUsd || '0.0000');
+      const modelRoutingEl = document.getElementById('modelRoutingCostBreakdown');
+      if (modelRoutingEl) modelRoutingEl.textContent = '$' + (data.modelRoutingCostSavedUsd || '0.0000');
+      const statErrorsEl = document.getElementById('statErrors');
+      if (statErrorsEl) statErrorsEl.textContent = data.errorCount || 0;
       const currentSim = document.getElementById('simModelSelect')?.value || 'actual';
       recalcCostWithModel(currentSim);
 
@@ -2483,17 +2634,35 @@ function renderDashboardHtml() {
         }).join('');
       }
 
-      // 6. Recent Logs Table
+      // 6. Recent Logs Table (with search & status filter)
+      renderAuditTable(data.recentLogs || []);
+      updatePipWidgetMetrics();
+    }
+
+    function renderAuditTable(logsArg) {
       const tbody = document.getElementById('telemetryTableBody');
-      const logs = data.recentLogs || [];
+      if (!tbody) return;
+      const source = Array.isArray(logsArg) ? logsArg : (cachedMetrics.recentLogs || []);
+      const q = (document.getElementById('auditSearchInput')?.value || '').toLowerCase().trim();
+      const statusFilter = document.getElementById('auditStatusFilter')?.value || 'all';
+      const logs = source.filter(l => {
+        if (statusFilter !== 'all' && (l.status || '') !== statusFilter) return false;
+        if (q) {
+          const hay = ((l.prompt || '') + ' ' + (l.modelName || l.model || '') + ' ' + (l.matchedSkills || []).join(' ')).toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return true;
+      });
       if (logs.length === 0) {
-        tbody.innerHTML = '<tr><td colspan="8" class="text-center text-secondary py-3">No telemetry recorded yet.</td></tr>';
+        tbody.innerHTML = '<tr><td colspan="8" class="text-center text-secondary py-3">No matching telemetry logs.</td></tr>';
       } else {
         tbody.innerHTML = logs.map(l => {
           const d = new Date(l.timestamp);
           const timeStr = d.toLocaleTimeString();
           let skillsHtml = '';
-          if (l.matchedSkills && l.matchedSkills.length > 0) {
+          if (l.status === 'error' || l.isError) {
+            skillsHtml = '<span class="badge bg-danger bg-opacity-25 text-danger border border-danger border-opacity-25">Error</span>';
+          } else if (l.matchedSkills && l.matchedSkills.length > 0) {
             skillsHtml = l.matchedSkills.map(s => \`<span class="badge badge-skill me-1 mb-1">\${escapeHtml(s)}</span>\`).join('');
           } else {
             skillsHtml = '<span class="badge badge-general">General (0 skills)</span>';
@@ -2505,7 +2674,7 @@ function renderDashboardHtml() {
             ? 'bg-danger bg-opacity-25 text-danger border border-danger border-opacity-25'
             : 'bg-warning bg-opacity-25 text-warning border border-warning border-opacity-25';
 
-          const mKey = (l.model || 'gemini-3-8-flash').toLowerCase();
+          const mKey = (l.model || 'unknown').toLowerCase();
           let badgeColor = 'bg-secondary bg-opacity-25 text-light';
           if (mKey.includes('claude') || mKey.includes('sonnet') || mKey.includes('opus')) {
             badgeColor = 'bg-primary bg-opacity-20 text-info border border-info border-opacity-25';
@@ -2515,7 +2684,7 @@ function renderDashboardHtml() {
             badgeColor = 'bg-success bg-opacity-20 text-success border border-success border-opacity-25';
           }
 
-          const modelName = l.modelName || l.model || 'Gemini 3.8 Flash (current)';
+          const modelName = l.modelName || l.model || 'Unknown model';
           const safeModelName = escapeHtml(modelName);
           const safePrompt = escapeHtml(l.prompt || '');
           const costDisplay = l.combinedCostSavedUsd ? '+$' + l.combinedCostSavedUsd : (l.costSavedUsd ? '+$' + l.costSavedUsd : '+$0.0000');
@@ -2538,7 +2707,6 @@ function renderDashboardHtml() {
           \`;
         }).join('');
       }
-      updatePipWidgetMetrics();
     }
 
     async function runLiveTest() {
@@ -2627,16 +2795,21 @@ function renderDashboardHtml() {
         const probList = document.getElementById('liveProbList');
         if (data.probabilities) {
           const sorted = Object.entries(data.probabilities).sort((a,b) => b[1] - a[1]).slice(0, 5);
+          const rawMap = data.rawProbabilities || {};
           probList.innerHTML = sorted.map(([name, p]) => {
             const pct = (p * 100).toFixed(1);
+            const rawP = typeof rawMap[name] === 'number' ? rawMap[name] : null;
+            const labelPct = (rawP !== null && Math.abs(rawP - p) >= 0.005)
+              ? \`\${(rawP * 100).toFixed(0)}% → \${pct}%\`
+              : \`\${pct}%\`;
             const isMatch = (data.matchedSkills || []).includes(name);
             return \`
               <div>
                 <div class="d-flex justify-content-between small mb-1">
                   <span class="mono \${isMatch ? 'text-success fw-bold' : 'text-secondary'}">
-                    \${isMatch ? '✓ ' : ''}\${name}
+                    \${isMatch ? '✓ ' : ''}\${escapeHtml(name)}
                   </span>
-                  <span class="mono \${isMatch ? 'text-success fw-bold' : 'text-secondary'}">\${pct}%</span>
+                  <span class="mono \${isMatch ? 'text-success fw-bold' : 'text-secondary'}">\${labelPct}</span>
                 </div>
                 <div class="prob-bar">
                   <div class="prob-fill" style="width: \${pct}%; background: \${isMatch ? '#27AE60' : '#2BA8A2'};"></div>
