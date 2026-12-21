@@ -69,6 +69,10 @@ node test-adversarial.mjs
 node test-adversarial-stress.mjs
 node test-challenger2-adversarial.mjs
 node test-empirical-stress.mjs
+
+# Audit harness health & run golden-set routing eval
+node index.mjs --doctor
+node index.mjs --eval evalset.example.json
 ```
 
 ### Data Isolation

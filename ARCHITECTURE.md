@@ -64,7 +64,11 @@ graph TD
 ## 3. Component Breakdown
 
 ### 3.1. CLI Core (`index.mjs`)
-- **Flag Parser (`parseFlags`)**: Separates wrapper-level flags (`--verbose`, `--dry-run`, `--dashboard`, `--compress`) from standard `agy` arguments (`-p`, `-i`, `--effort`).
+- **Flag Parser (`parseFlags`)**: Separates wrapper-level flags (`--verbose`, `--dry-run`, `--dashboard`, `--compress`, `--auto-model`, `--profile`, `--doctor`, `--sync-models`, `--eval`, `--no-cache`) from standard `agy` arguments (`-p`, `-i`, `--effort`, `--model`).
+- **Live Model Discovery & Ranking (`refreshModelCache`, `rankModelCapabilities`, `resolveRoutedModelLive`)**: Parses `agy models` TSV into `models-cache.json` (6-hour TTL, stale fallback offline), tracks `added` (new) and `removed` (expired) IDs, scores `low`/`medium`/`high` capability tiers, and auto-replaces expired `modelRouting` entries when `--auto-model` is active.
+- **Vibe vs. Production Profiles (`resolveProfile`)**: Applies non-mutating operational presets (`vibe` lowers threshold and caps medium to the fast model; `prod` raises threshold and retains `systematic-debugging`, `tdd`, and `security-audit` skills when mildly relevant).
+- **Harness Doctor & Eval Runner (`runDoctor`, `runEval`)**: Audits Node, API key, `AGENTS.md`, config validity, placeholder skills, live model expiry, hook registration, and dashboard status; scores `evalset.example.json` on Precision, Recall, F1, Effort Accuracy, General FP Rate, and p95 Latency.
+- **Opt-In TTL Routing Cache (`getCacheKey`)**: SHA256-keyed `router-cache.json` (capped at 200 entries, default `cacheTtlMs: 0`).
 - **Prompt Extractor & Rewriter (`extractUserPrompt`, `replaceUserPromptInArgs`)**: Safely parses and replaces user intent across flag styles (`-p`, `--prompt`, key=value, interactive, positional).
 - **Context Compressor & Token Pruner (`prunePromptTokens`, `compressContext`, `queryJevCompressor`)**: Protects fenced and inline code blocks via nonce sentinels, strips non-directive HTML comments, collapses repetitive tool logs, Docker layer downloads, and Node/Python internal runtime stack frames, while preserving sequential user instructions.
 - **Parallel Execution**: Runs `inferEffortLevel()` and `queryJevRouter()` in parallel via `Promise.all`; skips `saveTelemetry()` during `--dry-run`.
@@ -87,10 +91,11 @@ graph TD
 
 ### 3.3. Web Performance Dashboard (`dashboard.mjs`)
 - Single-file native Node.js HTTP server bound strictly to `127.0.0.1` (default port `3737`).
-- Flip7 Design System light theme (teal-coral-gold palette, cream inputs, colored glow elevation, 3-layer header logo) plus a compact 290px desktop PiP overlay (`#pipWidget`).
+- Flip7 Design System light theme (teal-coral-gold palette, cream inputs, colored glow elevation, 3-layer header logo), compact 290px desktop PiP overlay (`#pipWidget`), and inline offline CSS layout fallback.
 - Real-time SSE stream (`/api/events`) with `fs.watch` updates and 2s polling fallback.
-- Centralized `normalizeEntry()` for `schemaVersion: 2` and legacy v1 rows; excludes error rows from savings, general-mode counts, and average latency (`errorCount` exposed).
-- Interactive **Installed Skills Catalog & Routing Matrix** with HTML-escaped rendering, `data-*` handlers, sensitivity sliders, and unbiased auto-calibration (`POST /api/config/calibrate`).
+- Centralized `normalizeEntry()` for `schemaVersion: 2` and legacy v1 rows; excludes error rows from savings, general-mode counts, and average latency (`errorCount` exposed); tracks `modelRoutingCostSavedUsd` vs. frontier baseline.
+- Audit Log search + status filters (`All` / `Specialized` / `General` / `Error`), `GET /api/export?format=json|csv`, `GET /api/models/live` (`?refresh=1`), and monthly archive rotation (`>500` rows → `telemetry-archive-YYYY-MM.jsonl`).
+- Interactive **Installed Skills Catalog & Routing Matrix** with HTML-escaped rendering, `data-*` handlers, sensitivity sliders, `raw -> weighted` probabilities in Live Bench, and unbiased auto-calibration (`POST /api/config/calibrate`).
 
 ---
 

@@ -64,6 +64,10 @@ sequenceDiagram
 ## ✨ Features
 
 * **Zero-Dependency Core:** Pure Node.js ESM built on native platform primitives (`fetch`, `child_process`, `loadEnvFile`).
+* **Intelligent Model Routing (`--auto-model`) + Auto Expiry Guard:** Maps Jev's effort tier (`low`/`medium`/`high`) to a target model while preserving explicit `--model`/`/model` flags. Automatically checks `agy models` into `models-cache.json` (6-hour TTL), detects new/expired models, ranks capabilities dynamically, and switches away from expired IDs automatically.
+* **Vibe vs. Production Profiles (`--profile vibe|prod`):** Non-mutating presets balancing fast exploration (`vibe`) against stricter thresholds and verification/TDD/security skill retention (`prod`).
+* **Harness Audit (`--doctor`) & Routing Evals (`--eval`):** Audits Node, `TYPESAFE_API_KEY`, `AGENTS.md`, config validity, placeholder skills, live model expiry, hook registration, and dashboard status; scores golden-set prompts (`evalset.example.json`) on Precision, Recall, F1, Effort Accuracy, General FP Rate, and p95 Latency.
+* **Opt-In TTL Routing Cache (`cacheTtlMs`, `--no-cache`):** SHA256-keyed local cache (`router-cache.json`) for sub-10ms repeat routing when enabled (`0` = off by default).
 * **Context Compressor & Token Pruner (`--compress`):** Strips non-directive HTML comments, collapses repetitive tool logs, Docker layer downloads, and Node/Python internal runtime stack frames while preserving fenced/inline code blocks verbatim.
 * **Hybrid Context-Aware Follow-Up Routing:** Follow-up prompts (`"continue"`, `"fix this"`, `"why"`, etc.) automatically inherit topic context from previous conversation turns to prevent dropping specialized skills during multi-turn coding sessions.
 * **Skill Sensitivity Multipliers (`skillWeights`) & Unbiased Auto-Calibration:** Fine-tune sensitivity per skill (`0.1x` to `2.0x`) or auto-calibrate via `POST /api/config/calibrate` using unweighted `rawProbabilities` so weights never compound.
@@ -123,6 +127,20 @@ agy-smart --dashboard
 
 # Force prompt/context compression regardless of length
 agy-smart --compress -p "debug this long stack trace..."
+
+# Auto-route both model and effort (with live expiry fallback)
+agy-smart --auto-model -p "fix typo"
+
+# Use Google SDLC mode profiles (non-mutating)
+agy-smart --profile vibe -p "prototype a quick UI"
+agy-smart --profile prod -p "harden auth middleware"
+
+# Audit harness health & sync live models cache
+agy-smart --doctor
+agy-smart --sync-models
+
+# Run golden-set routing evaluation rubric
+agy-smart --eval evalset.example.json
 ```
 
 ---
@@ -140,10 +158,11 @@ Open your browser at **`http://127.0.0.1:3737`**:
 
 * **Flip7 Design System UI:** Retro-playful teal-coral-gold light theme with cream inputs, colored glow shadows, and a compact desktop PiP overlay toggle.
 * **Live SSE & Speedometer Gauges:** Real-time Server-Sent Events (`/api/events`) driving latency, skill reduction, and context compressor savings gauges (with automatic 2s polling fallback).
-* **Token Savings & Cost Estimator:** Calculates real excluded-skill token savings plus pruned prompt tokens, excluding errored router calls (`errorCount`).
-* **Interactive Test Bench:** Test prompts (with optional prior context and compression toggle) to inspect live Jev probabilities, effort scores, and token deltas.
+* **Token Savings, OpEx & Cost Estimator:** Calculates real excluded-skill token savings, pruned prompt tokens, and model-routing OpEx savings vs. the frontier baseline, excluding errored router calls (`errorCount`).
+* **Interactive Test Bench:** Test prompts (with optional prior context and compression toggle) to inspect live Jev `raw -> weighted` probabilities, effort scores, and token deltas.
 * **Skills Matrix & Auto-Calibration:** Adjust per-skill sensitivity sliders (`0.1x`–`2.0x`) or auto-calibrate from empirical `rawProbabilities`.
-* **Audit Logs:** Normalized `schemaVersion: 2` telemetry table with HTML-escaped rendering.
+* **Audit Logs, Filtering & Export:** Normalized `schemaVersion: 2` telemetry table with HTML-escaped rendering, search + status filters (`All` / `Specialized` / `General` / `Error`), `GET /api/export?format=json|csv`, archive rotation (>500 rows → `telemetry-archive-YYYY-MM.jsonl`), and inline offline CSS fallback.
+* **Live Ranked Models API:** `GET /api/models/live` (`?refresh=1`) serves the live `agy models` cache, capability rankings, and newly added/expired model diff.
 
 ---
 
@@ -160,8 +179,12 @@ Settings can be customized via `~/.gemini/antigravity-cli/agy-smart.config.json`
 | `skillWeights` | — | `{}` | Per-skill sensitivity multipliers (`0.1` to `2.0`, e.g. `{"docker-expert": 1.3}`) |
 | `compressThreshold` | `AGY_SMART_COMPRESS_THRESHOLD` | `200` | Minimum prompt length (chars) before auto-pruning triggers |
 | `autoCompress` | `AGY_SMART_AUTO_COMPRESS` | `true` | Enable automatic prompt compression in CLI and IDE hook |
+| `autoModel` | `AGY_SMART_AUTO_MODEL` | `false` | Opt-in model routing by Jev effort tier with live expiry fallback |
+| `modelRouting` | — | `{ low, medium, high }` | Preferred model IDs per tier (auto-replaced if expired in `agy models`) |
+| `profile` | `AGY_SMART_PROFILE` | `"default"` | Google SDLC mode preset: `default`, `vibe`, or `prod` |
+| `cacheTtlMs` | `AGY_SMART_CACHE_TTL_MS` | `0` | Opt-in TTL routing cache in ms (`0` = always live; override with `--no-cache`) |
 | `port` | `AGY_DASHBOARD_PORT` | `3737` | Local HTTP port for the web dashboard (binds to `127.0.0.1`) |
-| — | `AGY_SMART_HOME` | `~/.gemini/antigravity-cli` | Override directory for `telemetry.json` and `agy-smart.config.json` (used by tests) |
+| — | `AGY_SMART_HOME` | `~/.gemini/antigravity-cli` | Override directory for `telemetry.json`, `models-cache.json`, and `agy-smart.config.json` |
 
 ---
 
