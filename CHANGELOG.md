@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [1.5.1] - 2026-12-21
+
+### Added
+- **Auto-Check Expired & New Models w/ Capability Ranking Cache**:
+  - Added `parseAgyModelsOutput()`, `scoreModelCapability()`, `rankModelCapabilities()`, `refreshModelCache()`, and `resolveRoutedModelLive()` backed by `~/.gemini/antigravity-cli/models-cache.json` (6-hour TTL, stale-cache fallback when offline).
+  - Automatically checks `agy models` during `--auto-model` runs, detects added/removed models, ranks `low` / `medium` / `high` tiers, and auto-replaces expired configured models with a warning.
+  - Added `agy-smart --sync-models` CLI flag, live model expiry check in `--doctor`, and `GET /api/models/live` (`?refresh=1`) in `dashboard.mjs`.
+
+---
+
 ## [1.5.0] - 2026-12-21
 
 ### Added

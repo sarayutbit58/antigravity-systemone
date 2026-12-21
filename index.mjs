@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as http from "node:http";
@@ -238,6 +238,214 @@ export function resolveRoutedModel(effort, cfg = DEFAULTS) {
   return routing[effort] || routing.medium || DEFAULT_MODEL_ROUTING.medium;
 }
 
+// ─── Live Model Discovery, Expiry Check & Capabilities Ranking Cache ────────
+export const MODEL_CACHE_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours default
+
+export function getModelCachePath() {
+  return path.join(getAgySmartHome(), "models-cache.json");
+}
+
+/**
+ * Parse TSV output from `agy models` (`<id>\t<display name>`).
+ * @param {string} output
+ * @returns {Array<{ id: string, name: string }>}
+ */
+export function parseAgyModelsOutput(output) {
+  if (!output || typeof output !== "string") return [];
+  const seen = new Set();
+  const models = [];
+  for (const rawLine of output.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || !line.includes("\t")) continue;
+    const [idRaw, ...rest] = line.split("\t");
+    const id = (idRaw || "").trim();
+    const name = rest.join(" ").trim() || id;
+    if (!id || /\s/.test(id) || seen.has(id)) continue;
+    seen.add(id);
+    models.push({ id, name });
+  }
+  return models;
+}
+
+/**
+ * Score a model's capability tier heuristically from its ID and display name.
+ * Works for future model releases (e.g. gemini-5-*, claude-opus-6-*, etc.) without hardcoding exact IDs.
+ * @param {{ id: string, name: string }} model
+ */
+export function scoreModelCapability(model) {
+  const text = `${model.id} ${model.name}`.toLowerCase();
+  const verMatch = text.match(/(\d+)[.-](\d+)/) || text.match(/(?:gemini|claude|gpt)[-_ ]+(\d+)/);
+  const version = verMatch ? Number(`${verMatch[1]}.${verMatch[2] || 0}`) : 1.0;
+
+  const isOrchestrator = text.includes("orchestrator");
+  const isOpus = text.includes("opus");
+  const isSonnet = text.includes("sonnet");
+  const isNeon = text.includes("neon");
+  const isCarbon = text.includes("carbon");
+  const isHelium = text.includes("helium");
+  const isHydrogen = text.includes("hydrogen");
+  const isFlash = text.includes("flash");
+  const isPro = text.includes("pro") && !isOrchestrator;
+
+  const effortBonus = text.includes("xhigh") ? 2.5
+    : text.includes("high") ? 2.0
+    : text.includes("medium") ? 1.0
+    : text.includes("low") ? 0.2 : 0.8;
+
+  // High-tier score (max reasoning / complex architecture)
+  let highScore = version * 3 + effortBonus;
+  if (isOpus) highScore += 20;
+  else if (isOrchestrator) highScore += 18;
+  else if (isNeon) highScore += 14;
+  else if (isCarbon) highScore += 12;
+  else if (isPro) highScore += 10;
+  else if (isSonnet) highScore += 8;
+
+  // Medium-tier score (balanced coding & debugging)
+  let mediumScore = version * 3 + (text.includes("medium") ? 4 : 0);
+  if (isSonnet) mediumScore += 16;
+  else if (isNeon) mediumScore += 14;
+  else if (isCarbon) mediumScore += 13;
+  else if (isHydrogen) mediumScore += 12;
+  else if (isPro) mediumScore += 11;
+  else if (isHelium) mediumScore += 8;
+  if (text.includes("low") || text.includes("xhigh")) mediumScore -= 2;
+
+  // Low-tier score (fast, cheap, deterministic)
+  let lowScore = version * 2 + (text.includes("low") ? 5 : text.includes("medium") ? 2 : 0);
+  if (isHelium) lowScore += 18;
+  else if (isFlash) lowScore += 17;
+  else if (isHydrogen) lowScore += 14;
+  else if (isCarbon) lowScore += 9;
+  else if (isSonnet) lowScore += 6;
+  if (isOpus || isOrchestrator || text.includes("xhigh") || text.includes("high")) lowScore -= 6;
+
+  const tier = (isOpus || isOrchestrator) ? "frontier"
+    : (isHelium || isFlash) ? "fast"
+    : "balanced";
+
+  return {
+    ...model,
+    version,
+    tier,
+    scores: {
+      low: Math.round(lowScore * 10) / 10,
+      medium: Math.round(mediumScore * 10) / 10,
+      high: Math.round(highScore * 10) / 10,
+    },
+  };
+}
+
+/**
+ * Rank live models and pick best recommended model ID for low/medium/high effort tiers.
+ * @param {Array<{ id: string, name: string }>} models
+ * @param {Array<{ id: string }>} [previousModels=[]]
+ */
+export function rankModelCapabilities(models, previousModels = []) {
+  const ranked = models.map(scoreModelCapability);
+  const pickBest = (tier) => {
+    if (!ranked.length) return DEFAULT_MODEL_ROUTING[tier];
+    return [...ranked].sort((a, b) => b.scores[tier] - a.scores[tier] || b.version - a.version)[0].id;
+  };
+  const prevIds = new Set(previousModels.map((m) => m.id));
+  const currIds = new Set(ranked.map((m) => m.id));
+  const added = ranked.filter((m) => !prevIds.has(m.id)).map((m) => m.id);
+  const removed = previousModels.filter((m) => !currIds.has(m.id)).map((m) => m.id);
+
+  return {
+    models: ranked.sort((a, b) => b.scores.high - a.scores.high),
+    recommended: {
+      low: pickBest("low"),
+      medium: pickBest("medium"),
+      high: pickBest("high"),
+    },
+    added,
+    removed,
+  };
+}
+
+export function readModelCache() {
+  const cachePath = getModelCachePath();
+  if (!fs.existsSync(cachePath)) return null;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(cachePath, "utf8"));
+    return (parsed && Array.isArray(parsed.models)) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Auto-check live models via `agy models` with TTL caching, expiry diff, and capability ranking.
+ * @param {{ force?: boolean, ttlMs?: number, fetchOutputFn?: () => Promise<string> }} [options]
+ */
+export async function refreshModelCache(options = {}) {
+  const ttlMs = Number.isFinite(options.ttlMs) ? options.ttlMs : MODEL_CACHE_TTL_MS;
+  const force = Boolean(options.force);
+  const existing = readModelCache();
+
+  if (!force && existing && typeof existing.fetchedAt === "number" && (Date.now() - existing.fetchedAt) < ttlMs) {
+    return { ...existing, cacheHit: true };
+  }
+
+  const fetchOutput = options.fetchOutputFn || (() => new Promise((resolve, reject) => {
+    const cmd = process.platform === "win32" ? "agy.exe" : "agy";
+    execFile(cmd, ["models"], { timeout: 8000, windowsHide: true }, (err, stdout, stderr) => {
+      if (err) return reject(err);
+      resolve(`${stdout || ""}\n${stderr || ""}`);
+    });
+  }));
+
+  try {
+    const raw = await fetchOutput();
+    const parsed = parseAgyModelsOutput(raw);
+    if (!parsed.length) {
+      throw new Error("No models returned by agy models");
+    }
+    const ranked = rankModelCapabilities(parsed, existing?.models || []);
+    const payload = {
+      fetchedAt: Date.now(),
+      ttlMs,
+      ...ranked,
+    };
+    atomicWriteJson(getModelCachePath(), payload);
+    return { ...payload, cacheHit: false };
+  } catch (err) {
+    if (existing) {
+      return { ...existing, cacheHit: true, stale: true, error: err.message };
+    }
+    return {
+      fetchedAt: 0,
+      ttlMs,
+      models: [],
+      recommended: { ...DEFAULT_MODEL_ROUTING },
+      added: [],
+      removed: [],
+      cacheHit: false,
+      error: err.message,
+    };
+  }
+}
+
+/**
+ * Resolve model for an effort tier, automatically replacing expired models using the live cache.
+ * @param {"low" | "medium" | "high"} effort
+ * @param {object} cfg
+ * @param {object|null} modelCache
+ */
+export function resolveRoutedModelLive(effort, cfg = DEFAULTS, modelCache = null) {
+  const configured = resolveRoutedModel(effort, cfg);
+  if (!modelCache || !Array.isArray(modelCache.models) || !modelCache.models.length) {
+    return { model: configured, expiredFrom: null, cacheHit: Boolean(modelCache?.cacheHit) };
+  }
+  const liveIds = new Set(modelCache.models.map((m) => m.id));
+  if (liveIds.has(configured)) {
+    return { model: configured, expiredFrom: null, cacheHit: Boolean(modelCache.cacheHit) };
+  }
+  const replacement = modelCache.recommended?.[effort] || modelCache.models[0].id;
+  return { model: replacement, expiredFrom: configured, cacheHit: Boolean(modelCache.cacheHit) };
+}
+
 /**
  * Inject `--model <model>` only when the user did not explicitly specify a model flag or slash command.
  * @param {string[]} agyArgs
@@ -444,7 +652,7 @@ export function enrichShortPrompt(prompt, prevContext = "") {
  */
 export function parseFlags(argv) {
   let verbose = false, dryRun = false, dashboard = false, compress = false;
-  let autoModel = false, noCache = false, doctor = false, evalPath = null, profile = null;
+  let autoModel = false, noCache = false, doctor = false, syncModels = false, evalPath = null, profile = null;
   const agyArgs = [];
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -455,6 +663,7 @@ export function parseFlags(argv) {
     if (arg === "--auto-model") { autoModel = true; continue; }
     if (arg === "--no-cache") { noCache = true; continue; }
     if (arg === "--doctor" || arg === "--status") { doctor = true; continue; }
+    if (arg === "--sync-models") { syncModels = true; continue; }
     if (arg.startsWith("--profile=")) { profile = arg.slice(10).trim().toLowerCase(); continue; }
     if (arg === "--profile" && i + 1 < argv.length) { profile = argv[++i].trim().toLowerCase(); continue; }
     if (arg.startsWith("--eval=")) { evalPath = arg.slice(7).trim(); continue; }
@@ -465,7 +674,7 @@ export function parseFlags(argv) {
     }
     agyArgs.push(arg);
   }
-  return { verbose, dryRun, dashboard, compress, autoModel, noCache, doctor, evalPath, profile, agyArgs };
+  return { verbose, dryRun, dashboard, compress, autoModel, noCache, doctor, syncModels, evalPath, profile, agyArgs };
 }
 
 /**
@@ -1623,12 +1832,19 @@ export async function runDoctor(options = {}) {
     req.on("timeout", () => { req.destroy(); resolve(false); });
   });
 
+  const modelCache = await refreshModelCache({ force: Boolean(options.refreshModels) });
+  const liveIds = new Set((modelCache.models || []).map((m) => m.id));
+  const expiredRoutes = Object.entries(cfg.modelRouting || {})
+    .filter(([, id]) => liveIds.size > 0 && !liveIds.has(id))
+    .map(([tier, id]) => `${tier}:${id} -> ${modelCache.recommended?.[tier] || "?"}`);
+
   const checks = [
     { name: "Node.js >= 20.6.0", ok: nodeOk, detail: `v${process.versions.node}` },
     { name: "TYPESAFE_API_KEY", ok: apiKeySet, detail: apiKeySet ? "configured" : "missing (fallback mode)" },
     { name: "AGENTS.md harness", ok: Boolean(agentsFound), detail: agentsFound || "not found in cwd or home" },
     { name: "Config JSON validity", ok: configValid, detail: configValid ? `${configPath} (profile=${cfg.profile}, threshold=${cfg.threshold}, autoModel=${cfg.autoModel}, cacheTtlMs=${cfg.cacheTtlMs})` : configErr },
     { name: "Skills catalog", ok: skills.length > 0 && noisySkills.length === 0, detail: `${skills.length} skills${noisySkills.length ? `, ${noisySkills.length} placeholder: ${noisySkills.join(", ")}` : ", descriptions clean"}` },
+    { name: "Live models cache", ok: liveIds.size > 0 && expiredRoutes.length === 0, detail: liveIds.size > 0 ? `${liveIds.size} live${expiredRoutes.length ? ` | EXPIRED: ${expiredRoutes.join(", ")}` : " | routing up-to-date"}${modelCache.added?.length ? ` | +${modelCache.added.length} new` : ""}` : (modelCache.error || "unavailable") },
     { name: "PreInvocation hook", ok: hookRegistered, detail: hookRegistered ? `${hooksPath} (enabled)` : "not registered yet" },
     { name: "Dashboard server", ok: dashReachable, detail: dashReachable ? `http://127.0.0.1:${port} (reachable)` : `http://127.0.0.1:${port} (not running)` },
   ];
@@ -1720,12 +1936,21 @@ export async function runEval(evalPath, cfg = loadConfig(), options = {}) {
 
 // ─── CLI entrypoint ─────────────────────────────────────────────────────────
 async function run() {
-  const { verbose: flagVerbose, dryRun, dashboard, compress: flagCompress, autoModel: flagAutoModel, noCache, doctor, evalPath, profile: flagProfile, agyArgs } = parseFlags(process.argv.slice(2));
+  const { verbose: flagVerbose, dryRun, dashboard, compress: flagCompress, autoModel: flagAutoModel, noCache, doctor, syncModels, evalPath, profile: flagProfile, agyArgs } = parseFlags(process.argv.slice(2));
 
   // If dashboard flag is requested, launch web server
   if (dashboard) {
     const { startDashboardWithFallback } = await import("./dashboard.mjs");
     startDashboardWithFallback();
+    return;
+  }
+
+  if (syncModels) {
+    const cache = await refreshModelCache({ force: true });
+    console.log(`\x1b[36m🔄 [agy-smart] Synced ${cache.models.length} live models from agy${cache.error ? ` (error: ${cache.error})` : ""}\x1b[0m`);
+    if (cache.added?.length) console.log(`\x1b[32m   + New models: ${cache.added.join(", ")}\x1b[0m`);
+    if (cache.removed?.length) console.log(`\x1b[33m   - Expired models: ${cache.removed.join(", ")}\x1b[0m`);
+    console.log(`   Recommended routing: low=${cache.recommended.low} | medium=${cache.recommended.medium} | high=${cache.recommended.high}`);
     return;
   }
 
@@ -1801,13 +2026,20 @@ async function run() {
       }
     } catch { /* ignore */ }
 
-    // ── Infer reasoning effort & route skills in parallel via TypeSafe Jev ──
-    const [effortResult, result] = await Promise.all([
+    // ── Infer reasoning effort, route skills & refresh live models in parallel ──
+    const [effortResult, result, modelCache] = await Promise.all([
       inferEffortLevel(prunedPromptText, { timeoutMs: cfg.timeoutMs, prevContext: prevPrompt }),
       queryJevRouter(prunedPromptText, skills, cfg, undefined, prevPrompt),
+      (useAutoModel && !explicitModel) ? refreshModelCache({ force: noCache }) : Promise.resolve(null),
     ]);
     effectiveAgyArgs = injectEffortArg(effectiveAgyArgs, effortResult.effort);
-    const routedModel = (useAutoModel && !explicitModel) ? resolveRoutedModel(effortResult.effort, cfg) : "";
+    const liveRoute = (useAutoModel && !explicitModel)
+      ? resolveRoutedModelLive(effortResult.effort, cfg, modelCache)
+      : { model: "", expiredFrom: null };
+    const routedModel = liveRoute.model;
+    if (liveRoute.expiredFrom) {
+      console.log(`\x1b[33m⚠️  [Model Guard] Configured model "${liveRoute.expiredFrom}" is expired -> auto-switched to "${routedModel}" (run agy-smart --sync-models to review)\x1b[0m`);
+    }
     if (routedModel) {
       effectiveAgyArgs = injectModelArg(effectiveAgyArgs, routedModel, rawPrompt);
     }

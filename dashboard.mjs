@@ -4,7 +4,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import * as os from "node:os";
 import { exec } from "node:child_process";
-import { scanSkills, queryJevRouter, inferEffortLevel, loadConfig, saveConfig, loadEnv, calibrateSkills, prunePromptTokens, compressContext, estimateTokens, computeSavings, atomicWriteJson, getTelemetryPath, getAgySmartHome } from "./index.mjs";
+import { scanSkills, queryJevRouter, inferEffortLevel, loadConfig, saveConfig, loadEnv, calibrateSkills, prunePromptTokens, compressContext, estimateTokens, computeSavings, atomicWriteJson, getTelemetryPath, getAgySmartHome, refreshModelCache, readModelCache } from "./index.mjs";
 
 loadEnv();
 
@@ -754,6 +754,14 @@ export function createDashboardServer(options = {}) {
       metrics.calibration = calibrateSkills(logs, metrics.config.skillWeights, { threshold: metrics.config.threshold });
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify(metrics));
+      return;
+    }
+
+    if (url.pathname === "/api/models/live" && req.method === "GET") {
+      const force = url.searchParams.get("refresh") === "1" || url.searchParams.get("refresh") === "true";
+      const cache = force ? await refreshModelCache({ force: true }) : (readModelCache() || await refreshModelCache());
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(cache));
       return;
     }
 
