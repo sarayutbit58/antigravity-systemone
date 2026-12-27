@@ -118,10 +118,11 @@ console.log("Running confirmed-bug regression checks...\n");
   fs.writeFileSync(path.join(skillDir, "SKILL.md"), "---\nname: yaml-skill-name\ndescription: Folder name differs from YAML name\n---\nBody\n");
   const created = createSkillsConfig(tmp, ["yaml-skill-name"]);
   const written = JSON.parse(fs.readFileSync(created.skillsJsonPath, "utf8"));
-  assert.deepEqual(written.entries[2].include_only, ["dir-mismatch"]);
+  assert.equal(written.exclude.includes("dir-mismatch"), false);
+  assert.equal(written.exclude.includes("yaml-skill-name"), false);
   restoreSkillsConfig(created.skillsJsonPath, created.originalContent);
   fs.rmSync(tmp, { recursive: true, force: true });
-  console.log("  ✓ include_only uses skill folder names");
+  console.log("  ✓ matched skills stay visible by folder name");
 }
 
 {
@@ -252,8 +253,7 @@ console.log("Running confirmed-bug regression checks...\n");
   const created = createSkillsConfig(sub, []);
   assert.equal(created.skillsJsonPath, path.join(repo, ".agents", "skills.json"));
   const json = JSON.parse(fs.readFileSync(created.skillsJsonPath, "utf8"));
-  assert.equal(json.entries.some((e) => String(e.path).includes(path.join(repo, ".agents", "skills"))), true);
-  assert.equal(json.entries[0].exclude.includes("docker-expert"), true);
+  assert.equal(json.exclude.includes("docker-expert"), true);
   restoreSkillsConfig(created.skillsJsonPath, created.originalContent);
   fs.rmSync(repo, { recursive: true, force: true });
   console.log("  ✓ subdirectory runs write the repository-root skills manifest");
@@ -276,6 +276,79 @@ console.log("Running confirmed-bug regression checks...\n");
   assert.equal(isDashboardOrigin("http://127.0.0.1:3737", 3737), true);
   assert.equal(isDashboardOrigin("http://127.0.0.1:3738", 3737), false);
   console.log("  ✓ dashboard origin check accepts the default HTTP port");
+}
+
+{
+  const tele = path.join(TEST_HOME, "safe-lock.json");
+  fs.writeFileSync(tele, "[]");
+  assert.equal(saveTelemetry({ id: "safe", prompt: "p", timestamp: Date.now() }, tele), true);
+  const lockSource = fs.readFileSync(path.join(ROOT, "dashboard.mjs"), "utf8");
+  const tokenLine = lockSource.split("\n").find((line) => line.includes("const token ="));
+  assert.equal(tokenLine.includes(":"), false);
+  console.log("  ✓ telemetry lock filenames contain no colon");
+}
+
+{
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-ro-tele-"));
+  const tele = path.join(dir, "telemetry.json");
+  fs.writeFileSync(tele, "[]");
+  fs.chmodSync(dir, 0o555);
+  const server = createDashboardServer({ telemetryPath: tele });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = server.address().port;
+  const res = await get(port, "/api/metrics");
+  assert.equal(res.status, 200);
+  await new Promise((resolve) => server.close(resolve));
+  fs.chmodSync(dir, 0o755);
+  fs.rmSync(dir, { recursive: true, force: true });
+  console.log("  ✓ dashboard reads succeed when the telemetry directory is read-only");
+}
+
+{
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), "agy-keep-manifest-"));
+  fs.mkdirSync(path.join(repo, ".agents", "skills", "docker-expert"), { recursive: true });
+  fs.mkdirSync(path.join(repo, ".agents", "skills", "sql-pro"), { recursive: true });
+  fs.writeFileSync(path.join(repo, ".agents", "skills", "docker-expert", "SKILL.md"), "---\nname: docker-expert\ndescription: Docker.\n---\n");
+  fs.writeFileSync(path.join(repo, ".agents", "skills", "sql-pro", "SKILL.md"), "---\nname: sql-pro\ndescription: SQL.\n---\n");
+  const original = JSON.stringify({
+    entries: [{ path: "tools/agent-skills", exclude: ["load-test"] }],
+    exclude: ["already-hidden"],
+  }, null, 2);
+  fs.writeFileSync(path.join(repo, ".agents", "skills.json"), original);
+  const created = createSkillsConfig(repo, ["docker-expert"]);
+  const json = JSON.parse(fs.readFileSync(created.skillsJsonPath, "utf8"));
+  assert.equal(json.exclude.includes("sql-pro"), true);
+  assert.equal(json.exclude.includes("docker-expert"), false);
+  assert.equal(json.exclude.includes("already-hidden"), true);
+  assert.equal(json.entries[0].path, "tools/agent-skills");
+  restoreSkillsConfig(created.skillsJsonPath, created.originalContent);
+  assert.equal(fs.readFileSync(created.skillsJsonPath, "utf8"), original);
+  fs.rmSync(repo, { recursive: true, force: true });
+  console.log("  ✓ skills manifest hides unmatched folders and keeps existing entries");
+}
+
+{
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "agy-turn-count-"));
+  const transcript = path.join(home, "t.jsonl");
+  fs.writeFileSync(transcript, [
+    '{"type":"USER_INPUT","content":"first turn"}',
+    '{"type":"USER_INPUT","content":"second turn"}',
+    '{"type":"USER_INPUT","content":"third turn"}',
+    '{"content":"Model Selection changed to Gemini 3.8 Flash"}',
+    '{"type":"USER_INPUT","content":"continue"}',
+  ].join("\n"));
+  await new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [path.join(ROOT, "hook.mjs")], {
+      env: { ...process.env, HOME: home, AGY_SMART_HOME: home },
+      stdio: ["pipe", "ignore", "ignore"],
+    });
+    child.stdin.end(JSON.stringify({ transcriptPath: transcript, conversationId: "c-count", workspacePaths: [home] }));
+    child.on("exit", (code) => code === 0 ? resolve() : reject(new Error("hook " + code)));
+  });
+  const rows = JSON.parse(fs.readFileSync(path.join(home, "telemetry.json"), "utf8"));
+  assert.equal(rows[0].turnKey, "turn:4");
+  fs.rmSync(home, { recursive: true, force: true });
+  console.log("  ✓ hook turn key counts every user turn in the transcript");
 }
 
 console.log("\nAll regression checks passed.");

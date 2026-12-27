@@ -96,7 +96,7 @@ function staleLock(lockPath) {
   if (!raw) {
     try { return Date.now() - fs.statSync(lockPath).mtimeMs > 2000; } catch { return false; }
   }
-  const pid = Number(String(raw).split(":")[0]);
+  const pid = Number(String(raw).split(/[-:]/)[0]);
   if (!Number.isInteger(pid) || pid <= 0) return true;
   try {
     process.kill(pid, 0);
@@ -110,7 +110,7 @@ function withTelemetryLock(targetPath, fn) {
   const lockPath = `${targetPath}.lock`;
   fs.mkdirSync(path.dirname(targetPath), { recursive: true });
   const started = Date.now();
-  const token = `${process.pid}:${Date.now()}:${Math.random().toString(36).slice(2, 8)}`;
+  const token = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   const tmpPath = `${lockPath}.${token}`;
   fs.writeFileSync(tmpPath, token, "utf8");
   while (true) {
@@ -162,22 +162,36 @@ export function isDashboardOrigin(origin, boundPort) {
 
 function getTelemetry(customPath = null) {
   const targetPath = customPath || getTelemetryPath();
-  return withTelemetryLock(targetPath, () => readTelemetryForWrite(targetPath).entries);
+  const current = readTelemetryRaw(targetPath);
+  if (!current.corrupt) return current.entries;
+  try {
+    return withTelemetryLock(targetPath, () => readTelemetryForWrite(targetPath).entries);
+  } catch {
+    return [];
+  }
 }
 
 export function saveTelemetry(entry, customPath = null) {
   const targetPath = customPath || getTelemetryPath();
-  return withTelemetryLock(targetPath, () => saveTelemetryUnlocked(entry, targetPath));
+  try {
+    return withTelemetryLock(targetPath, () => saveTelemetryUnlocked(entry, targetPath));
+  } catch {
+    return false;
+  }
 }
 
 export function clearTelemetry(customPath = null) {
   const targetPath = customPath || getTelemetryPath();
-  return withTelemetryLock(targetPath, () => {
-    const current = readTelemetryForWrite(targetPath);
-    if (current.corrupt) return false;
-    atomicWriteJson(targetPath, []);
-    return true;
-  });
+  try {
+    return withTelemetryLock(targetPath, () => {
+      const current = readTelemetryForWrite(targetPath);
+      if (current.corrupt) return false;
+      atomicWriteJson(targetPath, []);
+      return true;
+    });
+  } catch {
+    return false;
+  }
 }
 
 function saveTelemetryUnlocked(entry, customPath = null) {

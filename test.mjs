@@ -124,7 +124,10 @@ console.log("🧪 Running agy-smart verification tests (live-only mode)...\n");
     // Matched skills
     const { skillsJsonPath, originalContent } = createSkillsConfig(tmpDir, ["react-best-practices", "docker-expert"]);
     const json = JSON.parse(fs.readFileSync(skillsJsonPath, "utf8"));
-    assert.deepEqual(json.entries[0].include_only, ["react-best-practices", "docker-expert"]);
+    assert.equal(Array.isArray(json.exclude), true);
+    assert.equal(json.exclude.includes("react-best-practices"), false);
+    assert.equal(json.exclude.includes("docker-expert"), false);
+    assert.equal(json.exclude.includes(".*"), false);
 
     restoreSkillsConfig(skillsJsonPath, originalContent);
     assert.ok(!fs.existsSync(skillsJsonPath), "Should be cleaned up");
@@ -132,8 +135,8 @@ console.log("🧪 Running agy-smart verification tests (live-only mode)...\n");
     // General mode
     const gen = createSkillsConfig(tmpDir, []);
     const genJson = JSON.parse(fs.readFileSync(gen.skillsJsonPath, "utf8"));
-    assert.ok(Array.isArray(genJson.entries[0].exclude));
-    assert.equal(genJson.entries[0].exclude.includes(".*"), false);
+    assert.ok(Array.isArray(genJson.exclude));
+    assert.equal(genJson.exclude.includes(".*"), false);
     restoreSkillsConfig(gen.skillsJsonPath, gen.originalContent);
 
     console.log("  ✓ createSkillsConfig & restoreSkillsConfig");

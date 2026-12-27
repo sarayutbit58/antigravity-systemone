@@ -1009,19 +1009,9 @@ export function findRepoRoot(workspaceRoot) {
 function workspaceSkillRoots(workspaceRoot) {
   const start = path.resolve(workspaceRoot);
   const roots = [path.join(start, ".agents", "skills")];
-  let dir = start;
-  let repoRoot = null;
-  while (true) {
-    if (fs.existsSync(path.join(dir, ".git")) || fs.existsSync(path.join(dir, ".jj"))) {
-      repoRoot = dir;
-      break;
-    }
-    const parent = path.dirname(dir);
-    if (parent === dir) break;
-    dir = parent;
-  }
+  const repoRoot = findRepoRoot(start);
   if (!repoRoot) return roots;
-  dir = start;
+  let dir = start;
   while (dir !== repoRoot) {
     dir = path.dirname(dir);
     roots.push(path.join(dir, ".agents", "skills"));
@@ -1313,16 +1303,24 @@ export function createSkillsConfig(workspaceRoot, matchedSkills) {
   fs.mkdirSync(agentsDir, { recursive: true });
 
   const skills = scanSkills(workspaceRoot);
-  const includeOnly = resolveSkillDirNames(matchedSkills, skills);
-  const excludeNames = skills.map(skillDirName).filter(Boolean);
-  const skillPaths = [
-    "~/.gemini/config/skills",
-    "~/.agents/skills",
-    ...workspaceSkillRoots(workspaceRoot),
-  ];
-  const configContent = includeOnly.length > 0
-    ? { entries: skillPaths.map((skillPath) => ({ path: skillPath, include_only: includeOnly })) }
-    : { entries: skillPaths.map((skillPath) => ({ path: skillPath, exclude: excludeNames })) };
+  const keep = new Set(resolveSkillDirNames(matchedSkills, skills));
+  const scanned = [...new Set(skills.map(skillDirName).filter(Boolean))];
+  const hide = matchedSkills.length > 0 ? scanned.filter((name) => !keep.has(name)) : scanned;
+
+  let existing = null;
+  if (originalContent !== null) {
+    try {
+      const parsed = JSON.parse(originalContent);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) existing = parsed;
+    } catch {
+      existing = null;
+    }
+  }
+  const priorExclude = Array.isArray(existing?.exclude) ? existing.exclude.filter((name) => typeof name === "string") : [];
+  const configContent = {
+    ...(existing || {}),
+    exclude: [...new Set([...priorExclude, ...hide])],
+  };
 
   fs.writeFileSync(skillsJsonPath, JSON.stringify(configContent, null, 2), "utf8");
   return { skillsJsonPath, originalContent };
@@ -2234,8 +2232,6 @@ async function run() {
     console.log("\x1b[90m🛑 [dry-run] Exiting without launching agy.\x1b[0m");
     return;
   }
-
-  if (passThrough) effectiveAgyArgs = [...agyArgs];
 
   // ── Cleanup hooks ──
   if (cleanupHook) {

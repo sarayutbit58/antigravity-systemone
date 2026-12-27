@@ -61,6 +61,17 @@ async function main() {
       let userTurnOrdinal = 0;
       let transcriptModel = "";
 
+      for (const line of lines) {
+        if (!line || typeof line !== "string") continue;
+        let step = null;
+        try { step = JSON.parse(line); } catch { step = null; }
+        if (step?.source === "MODEL") continue;
+        const rawCandidate = (step?.type === "USER_INPUT" && step?.content)
+          ? step.content
+          : (typeof step?.content === "string" && /<USER_REQUEST>/.test(step.content) ? step.content : "");
+        if (rawCandidate) userTurnOrdinal += 1;
+      }
+
       for (let i = lines.length - 1; i >= 0; i--) {
         const line = lines[i];
         if (!line || typeof line !== "string") continue;
@@ -86,7 +97,6 @@ async function main() {
           const m = rawCandidate.match(/<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/);
           const rawText = (m ? m[1] : rawCandidate).trim();
           const text = stripSlashCommands(rawText);
-          userTurnOrdinal += 1;
           if (!lastUserPrompt) {
             lastRawPrompt = rawText;
             lastUserPrompt = text;
