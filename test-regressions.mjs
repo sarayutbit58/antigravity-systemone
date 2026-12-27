@@ -1,0 +1,178 @@
+import assert from "node:assert/strict";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { spawn } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import {
+  parseFlags,
+  extractModel,
+  injectModelArg,
+  injectEffortArg,
+  loadConfig,
+  saveConfig,
+  scanSkills,
+  createSkillsConfig,
+  restoreSkillsConfig,
+  ensureHookRegistered,
+  getConfigPath,
+} from "./index.mjs";
+import { alreadyLogged } from "./hook.mjs";
+import {
+  resolveModelPricing,
+  telemetryToCsv,
+  saveTelemetry,
+  createDashboardServer,
+} from "./dashboard.mjs";
+import * as http from "node:http";
+
+const TEST_HOME = fs.mkdtempSync(path.join(os.tmpdir(), "agy-smart-regress-"));
+process.env.AGY_SMART_HOME = TEST_HOME;
+const ROOT = path.dirname(fileURLToPath(import.meta.url));
+
+function get(port, reqPath) {
+  return new Promise((resolve, reject) => {
+    http.get(`http://127.0.0.1:${port}${reqPath}`, (res) => {
+      let body = "";
+      res.on("data", (c) => (body += c));
+      res.on("end", () => resolve({ status: res.statusCode, body, headers: res.headers }));
+    }).on("error", reject);
+  });
+}
+
+console.log("Running confirmed-bug regression checks...\n");
+
+{
+  const parsed = parseFlags(["--dry-run", "-p", "dashboard"]);
+  assert.equal(parsed.dashboard, false);
+  assert.deepEqual(parsed.agyArgs, ["-p", "dashboard"]);
+  const dashed = parseFlags(["--", "--dry-run", "-p", "hello"]);
+  assert.equal(dashed.dryRun, false);
+  assert.deepEqual(dashed.agyArgs, ["--", "--dry-run", "-p", "hello"]);
+  console.log("  ✓ parseFlags keeps prompt token dashboard and honors --");
+}
+
+{
+  assert.equal(extractModel(["-p", "x", "-m=claude-opus-4-6"], "x", ""), "claude-opus-4-6");
+  assert.deepEqual(
+    injectModelArg(["-p", "x", "-m=claude-opus-4-6"], "gemini-3-8-flash", "x"),
+    ["-p", "x", "-m=claude-opus-4-6"]
+  );
+  assert.deepEqual(
+    injectEffortArg(["-p", "hello", "--effort", "high"], "medium"),
+    ["-p", "hello", "--effort", "high"]
+  );
+  console.log("  ✓ explicit -m= and --effort are preserved");
+}
+
+{
+  process.env.AGY_SMART_AUTO_COMPRESS = "TRUE";
+  process.env.AGY_SMART_VERBOSE = "TRUE";
+  const cfg = loadConfig();
+  assert.equal(cfg.autoCompress, true);
+  assert.equal(cfg.verbose, true);
+  delete process.env.AGY_SMART_AUTO_COMPRESS;
+  delete process.env.AGY_SMART_VERBOSE;
+  fs.writeFileSync(getConfigPath(), JSON.stringify({ threshold: 2, maxSkills: 0, timeoutMs: 1, customUserKey: "keep-me" }));
+  const clamped = loadConfig();
+  assert.equal(clamped.threshold, 0.95);
+  assert.equal(clamped.maxSkills, 1);
+  assert.equal(clamped.timeoutMs, 200);
+  const saved = saveConfig({ verbose: true });
+  const onDisk = JSON.parse(fs.readFileSync(getConfigPath(), "utf8"));
+  assert.equal(onDisk.customUserKey, "keep-me");
+  assert.equal(saved.verbose, true);
+  console.log("  ✓ config bools, clamps, and extra keys");
+}
+
+{
+  const proj = fs.mkdtempSync(path.join(os.tmpdir(), "agy-skill-root-"));
+  fs.mkdirSync(path.join(proj, ".git"));
+  fs.mkdirSync(path.join(proj, ".agents", "skills", "demo-skill"), { recursive: true });
+  fs.writeFileSync(path.join(proj, ".agents", "skills", "demo-skill", "SKILL.md"), "---\nname: demo-skill\ndescription: Demo skill for regression\n---\nDemo\n");
+  fs.mkdirSync(path.join(proj, "src"));
+  const fromSrc = scanSkills(path.join(proj, "src")).map((s) => s.name);
+  assert.ok(fromSrc.includes("demo-skill"), "scanSkills should walk to the repository root");
+  fs.rmSync(proj, { recursive: true, force: true });
+  console.log("  ✓ scanSkills walks parent folders to the repository root");
+}
+
+{
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "agy-skills-json-"));
+  const skillDir = path.join(tmp, ".agents", "skills", "dir-mismatch");
+  fs.mkdirSync(skillDir, { recursive: true });
+  fs.writeFileSync(path.join(skillDir, "SKILL.md"), "---\nname: yaml-skill-name\ndescription: Folder name differs from YAML name\n---\nBody\n");
+  const created = createSkillsConfig(tmp, ["yaml-skill-name"]);
+  const written = JSON.parse(fs.readFileSync(created.skillsJsonPath, "utf8"));
+  assert.deepEqual(written.entries[2].include_only, ["dir-mismatch"]);
+  restoreSkillsConfig(created.skillsJsonPath, created.originalContent);
+  fs.rmSync(tmp, { recursive: true, force: true });
+  console.log("  ✓ include_only uses skill folder names");
+}
+
+{
+  const rows = [];
+  for (let i = 0; i < 11; i++) rows.push({ stepIndex: 100 + i, prompt: "other " + i });
+  rows.push({ stepIndex: 3, prompt: "target prompt" });
+  const tele = path.join(TEST_HOME, "window.json");
+  fs.writeFileSync(tele, JSON.stringify(rows));
+  assert.equal(alreadyLogged("target prompt", 3, tele), true);
+  console.log("  ✓ alreadyLogged finds a match older than 10 rows");
+}
+
+{
+  const pricing = resolveModelPricing("totally-new-model");
+  assert.equal(pricing.inputPerM, 0);
+  assert.equal(pricing.isUnknown, true);
+  const csv = telemetryToCsv([{ id: "1", timestamp: 1, prompt: "=CMD()", model: "x", matchedSkills: [], status: "general_mode" }]);
+  assert.ok(csv.includes("'=CMD()") || csv.includes("\"'=CMD()\""));
+  console.log("  ✓ unknown model rate is zero and CSV formulas are neutralized");
+}
+
+{
+  const tele = path.join(TEST_HOME, "race.json");
+  fs.writeFileSync(tele, "[]");
+  const kids = Array.from({ length: 20 }, (_, i) => new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, ["--input-type=module", "-e", `
+      import { saveTelemetry } from ${JSON.stringify(path.join(ROOT, "dashboard.mjs"))};
+      saveTelemetry({ id: "race-${i}", prompt: "p${i}", timestamp: Date.now() }, ${JSON.stringify(tele)});
+    `], { stdio: "ignore", env: process.env });
+    child.on("exit", (code) => code === 0 ? resolve() : reject(new Error("child " + code)));
+  }));
+  await Promise.all(kids);
+  const logs = JSON.parse(fs.readFileSync(tele, "utf8"));
+  assert.equal(logs.length, 20);
+  console.log("  ✓ concurrent saveTelemetry keeps every row");
+}
+
+{
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "agy-dash-reg-"));
+  const prev = process.env.AGY_SMART_HOME;
+  process.env.AGY_SMART_HOME = home;
+  fs.writeFileSync(path.join(home, "telemetry.json"), "{not json");
+  const server = createDashboardServer({ telemetryPath: path.join(home, "telemetry.json") });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  const port = server.address().port;
+  await get(port, "/api/metrics");
+  await get(port, "/api/metrics");
+  await get(port, "/api/metrics");
+  const backups = fs.readdirSync(home).filter((f) => f.includes("corrupt"));
+  assert.equal(backups.length, 1);
+  await new Promise((resolve) => server.close(resolve));
+  process.env.AGY_SMART_HOME = prev;
+  fs.rmSync(home, { recursive: true, force: true });
+  console.log("  ✓ corrupt telemetry is backed up once");
+}
+
+{
+  assert.equal(fs.existsSync(path.join(ROOT, "agy-smart.sh")), true);
+  assert.equal(fs.existsSync(path.join(ROOT, "agy-smart.cmd")), true);
+  assert.equal(fs.existsSync(path.join(ROOT, "agy-smart.ps1")), true);
+  const example = JSON.parse(fs.readFileSync(path.join(ROOT, "hooks.example.json"), "utf8"));
+  const command = example["agy-smart-router"].PreInvocation[0].command;
+  assert.equal(command.includes("./hook.mjs"), false);
+  console.log("  ✓ wrappers exist and hook example is not cwd-relative");
+}
+
+console.log("\nAll regression checks passed.");
+fs.rmSync(TEST_HOME, { recursive: true, force: true });
