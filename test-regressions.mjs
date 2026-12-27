@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   parseFlags,
@@ -349,6 +349,49 @@ console.log("Running confirmed-bug regression checks...\n");
   assert.equal(rows[0].turnKey, "turn:4");
   fs.rmSync(home, { recursive: true, force: true });
   console.log("  ✓ hook turn key counts every user turn in the transcript");
+}
+
+{
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-stuck-lock-"));
+  const tele = path.join(dir, "telemetry.json");
+  const lock = `${tele}.lock`;
+  fs.writeFileSync(tele, "[]");
+  fs.writeFileSync(lock, "999999-1-dead");
+  const marked = spawnSync("sudo", ["-n", "chattr", "+i", lock], { encoding: "utf8" });
+  assert.equal(marked.status, 0, marked.stderr || "could not make the stale lock immutable");
+  const started = Date.now();
+  const saved = saveTelemetry({ id: "stuck", prompt: "p", timestamp: Date.now() }, tele);
+  const elapsed = Date.now() - started;
+  spawnSync("sudo", ["-n", "chattr", "-i", lock]);
+  assert.equal(saved, false);
+  assert.equal(elapsed < 7000, true, `stale lock removal hung for ${elapsed}ms`);
+  fs.rmSync(dir, { recursive: true, force: true });
+  console.log("  ✓ an unremovable stale lock returns within the timeout");
+}
+
+{
+  const tele = path.join(TEST_HOME, "nolink.json");
+  fs.writeFileSync(tele, "[]");
+  const preload = path.join(TEST_HOME, "nolink-preload.mjs");
+  fs.writeFileSync(preload, `
+    import fs from "node:fs";
+    import { syncBuiltinESMExports } from "node:module";
+    fs.linkSync = function linkSyncUnsupported() {
+      const err = new Error("operation not supported");
+      err.code = "ENOTSUP";
+      throw err;
+    };
+    syncBuiltinESMExports();
+  `);
+  const child = spawnSync(process.execPath, ["--import", pathToFileURL(preload).href, "--input-type=module", "-e", `
+    import { saveTelemetry } from ${JSON.stringify(pathToFileURL(path.join(ROOT, "dashboard.mjs")).href)};
+    const ok = saveTelemetry({ id: "nolink", prompt: "p", timestamp: Date.now() }, ${JSON.stringify(tele)});
+    if (!ok) process.exit(2);
+  `], { encoding: "utf8" });
+  assert.equal(child.status, 0, child.stderr || "save failed without hard links");
+  const rows = JSON.parse(fs.readFileSync(tele, "utf8"));
+  assert.equal(rows[0].id, "nolink");
+  console.log("  ✓ telemetry saves when hard links are unsupported");
 }
 
 console.log("\nAll regression checks passed.");

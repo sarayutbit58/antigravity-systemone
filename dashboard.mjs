@@ -106,6 +106,25 @@ function staleLock(lockPath) {
   }
 }
 
+function publishLock(tmpPath, lockPath, token) {
+  try {
+    fs.linkSync(tmpPath, lockPath);
+    return;
+  } catch (err) {
+    if (err.code === "EEXIST") throw err;
+    if (!["ENOTSUP", "EOPNOTSUPP", "ENOSYS", "EXDEV", "EPERM", "EMLINK"].includes(err.code)) throw err;
+  }
+  const fd = fs.openSync(lockPath, "wx");
+  try {
+    fs.writeSync(fd, token);
+  } catch (err) {
+    try { fs.closeSync(fd); } catch { /* ignore */ }
+    try { fs.unlinkSync(lockPath); } catch { /* ignore */ }
+    throw err;
+  }
+  fs.closeSync(fd);
+}
+
 function withTelemetryLock(targetPath, fn) {
   const lockPath = `${targetPath}.lock`;
   fs.mkdirSync(path.dirname(targetPath), { recursive: true });
@@ -115,7 +134,7 @@ function withTelemetryLock(targetPath, fn) {
   fs.writeFileSync(tmpPath, token, "utf8");
   while (true) {
     try {
-      fs.linkSync(tmpPath, lockPath);
+      publishLock(tmpPath, lockPath, token);
       break;
     } catch (err) {
       if (err.code !== "EEXIST") {
@@ -127,7 +146,6 @@ function withTelemetryLock(targetPath, fn) {
           const seen = fs.readFileSync(lockPath, "utf8");
           if (staleLock(lockPath) && fs.readFileSync(lockPath, "utf8") === seen) fs.unlinkSync(lockPath);
         } catch { /* ignore */ }
-        continue;
       }
       if (Date.now() - started > 5000) {
         try { fs.unlinkSync(tmpPath); } catch { /* ignore */ }
