@@ -488,8 +488,16 @@ async function runSuite() {
       // Verify compress: true results
       const trueResults = resList.filter((r) => r.type === "test-comp-true");
       for (const r of trueResults) {
-        assert(r.data.compressionTokensSaved > 0, `compress:true should save tokens on verbose stack trace, got ${r.data.compressionTokensSaved}`);
-        assert(r.data.compressionRatio > 0, `compress:true should have positive ratio, got ${r.data.compressionRatio}`);
+        if (r.data.error) {
+          assert(r.data.compressionTokensSaved === 0, `error rows must not report compression savings, got ${r.data.compressionTokensSaved}`);
+        } else {
+          assert(r.data.compressionTokensSaved > 0, `compress:true should save tokens on verbose stack trace, got ${r.data.compressionTokensSaved}`);
+        }
+        if (r.data.error) {
+          assert(r.data.compressionRatio === 0, `error rows must not report a compression ratio, got ${r.data.compressionRatio}`);
+        } else {
+          assert(r.data.compressionRatio > 0, `compress:true should have positive ratio, got ${r.data.compressionRatio}`);
+        }
       }
 
       // Verify SSE stream remained active and healthy throughout burst

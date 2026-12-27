@@ -124,7 +124,10 @@ console.log("🧪 Running agy-smart verification tests (live-only mode)...\n");
     // Matched skills
     const { skillsJsonPath, originalContent } = createSkillsConfig(tmpDir, ["react-best-practices", "docker-expert"]);
     const json = JSON.parse(fs.readFileSync(skillsJsonPath, "utf8"));
-    assert.deepEqual(json.entries[0].include_only, ["react-best-practices", "docker-expert"]);
+    assert.equal(Array.isArray(json.exclude), true);
+    assert.equal(json.exclude.includes("react-best-practices"), false);
+    assert.equal(json.exclude.includes("docker-expert"), false);
+    assert.equal(json.exclude.includes(".*"), false);
 
     restoreSkillsConfig(skillsJsonPath, originalContent);
     assert.ok(!fs.existsSync(skillsJsonPath), "Should be cleaned up");
@@ -132,7 +135,8 @@ console.log("🧪 Running agy-smart verification tests (live-only mode)...\n");
     // General mode
     const gen = createSkillsConfig(tmpDir, []);
     const genJson = JSON.parse(fs.readFileSync(gen.skillsJsonPath, "utf8"));
-    assert.deepEqual(genJson.entries[0].exclude, [".*"]);
+    assert.ok(Array.isArray(genJson.exclude));
+    assert.equal(genJson.exclude.includes(".*"), false);
     restoreSkillsConfig(gen.skillsJsonPath, gen.originalContent);
 
     console.log("  ✓ createSkillsConfig & restoreSkillsConfig");
@@ -170,17 +174,18 @@ console.log("🧪 Running agy-smart verification tests (live-only mode)...\n");
   const teleFile = path.join(tmpDir, "telemetry.json");
   try {
     fs.writeFileSync(teleFile, JSON.stringify([
-      { id: "ide-1", stepIndex: 5, prompt: "conversation A prompt" }
+      { id: "ide-1", stepIndex: 5, prompt: "conversation A prompt", conversationId: "conv-a" }
     ]), "utf8");
 
     // Case 1: Same stepIndex but different prompt (Conversation B) -> MUST NOT be marked already logged
-    assert.equal(alreadyLogged("conversation B prompt", 5, teleFile), false, "Different prompt at same stepIndex must not collide");
+    assert.equal(alreadyLogged("conversation B prompt", 5, teleFile, "conv-a"), false, "Different prompt at same stepIndex must not collide");
 
     // Case 2: Same stepIndex and same prompt (within same turn re-invocation) -> MUST be marked already logged
-    assert.equal(alreadyLogged("conversation A prompt", 5, teleFile), true, "Same prompt at same stepIndex must dedup");
+    assert.equal(alreadyLogged("conversation A prompt", 5, teleFile, "conv-a"), true, "Same prompt at same stepIndex must dedup");
 
     // Case 3: Different stepIndex, same prompt -> MUST NOT be marked already logged (new turn)
-    assert.equal(alreadyLogged("conversation A prompt", 6, teleFile), false, "New turn with same prompt must run");
+    assert.equal(alreadyLogged("conversation A prompt", 6, teleFile, "conv-a"), false, "New turn with same prompt must run");
+    assert.equal(alreadyLogged("conversation A prompt", 5, teleFile, "conv-b"), false, "Same prompt in another conversation must run");
 
     console.log("  ✓ alreadyLogged (cross-conversation collision guard & turn deduplication)");
   } finally {
@@ -227,17 +232,17 @@ console.log("🧪 Running agy-smart verification tests (live-only mode)...\n");
   assert.deepEqual(injectEffortArg(["-p", "hello"], "high"), ["-p", "hello", "--effort", "high"]);
   assert.deepEqual(injectEffortArg(["-i", "prompt"], "low"), ["-i", "prompt", "--effort", "low"]);
 
-  // Case 2: Forces System One effort over manual --effort flags (Jev authority)
-  assert.deepEqual(injectEffortArg(["-p", "hello", "--effort", "low"], "high"), ["-p", "hello", "--effort", "high"]);
-  assert.deepEqual(injectEffortArg(["-p", "hello", "--effort=medium"], "high"), ["-p", "hello", "--effort", "high"]);
+  // Case 2: Preserves an explicit --effort flag
+  assert.deepEqual(injectEffortArg(["-p", "hello", "--effort", "low"], "high"), ["-p", "hello", "--effort", "low"]);
+  assert.deepEqual(injectEffortArg(["-p", "hello", "--effort=medium"], "high"), ["-p", "hello", "--effort=medium"]);
 
-  // Case 3: Preserves manual --model while overriding --effort
+  // Case 3: Preserves manual --model and explicit --effort
   assert.deepEqual(
     injectEffortArg(["--model", "claude-3-7-sonnet", "-p", "hello", "--effort", "low"], "medium"),
-    ["--model", "claude-3-7-sonnet", "-p", "hello", "--effort", "medium"]
+    ["--model", "claude-3-7-sonnet", "-p", "hello", "--effort", "low"]
   );
 
-  console.log("  ✓ injectEffortArg (enforces System One effort & preserves selected --model)");
+  console.log("  ✓ injectEffortArg (injects effort when missing and preserves explicit --effort/--model)");
 }
 
 // ─── Test 12: extractModel detection from prompt & CLI args ─────────────────

@@ -20,8 +20,8 @@ By default, Antigravity discovers and mounts all installed skills (often 50+ ski
 ### The System 1 Solution
 `agy-smart` decouples **routing** from **reasoning**:
 1. **Ultra-Fast Classification:** Evaluates candidate skills via TypeSafe Jev in parallel using typed `Noul` (probability) questions in **<800ms**.
-2. **Selective Mounting:** Dynamically generates a session-scoped `.agents/skills.json` using Antigravity's native `include_only` directive.
-3. **Zero-Token General Mode:** If the request is general coding or conversation, all skills are excluded (`exclude: [".*"]`), saving 100% of skill token overhead.
+2. **Selective Mounting:** Dynamically generates a session-scoped `.agents/skills.json` whose top-level `exclude` list hides unmatched scanned skill folder names.
+3. **Zero-Token General Mode:** If the request is general coding or conversation, every scanned skill folder name is listed in the top-level `exclude` array.
 4. **Resilient Lifecycle:** Automatically restores or removes temporary configuration upon exit or interrupt (`Ctrl+C`).
 5. **Auto `--effort` Allocation:** Evaluates prompt reasoning depth using TypeSafe's typed `Score` primitive in <400ms, automatically injecting `--effort low|medium|high` into Antigravity CLI while strictly preserving explicit user flags.
 
@@ -44,10 +44,10 @@ sequenceDiagram
     
     alt Skill(s) Match (Noul >= Threshold)
         Jev-->>CLI: [postgresql-optimization: 98%, sql-pro: 97%]
-        CLI->>FS: Write include_only: ["postgresql-optimization", "sql-pro"]
+        CLI->>FS: Write top-level exclude for unmatched skill folders
     else General Task / No Match
         Jev-->>CLI: Probabilities < 0.5 (No match)
-        CLI->>FS: Write exclude: [".*"] (Zero Skill Overhead)
+        CLI->>FS: Write top-level exclude of every scanned skill folder
     else Timeout (>2000ms) / Network Issue
         CLI-->>CLI: Graceful Fallback (Launch agy normally)
     end
@@ -92,6 +92,12 @@ cd antigravity-systemone
 npm install
 npm link
 ```
+
+### Skill filter file
+On a successful CLI route, `agy-smart` writes `.agents/skills.json` at the repository root when the workspace is inside a git or jj repository, otherwise in the current directory. Manifests add to the standard skill folders; they do not replace them. Entry-level `include_only` only narrows what that entry adds. The documented way to hide skills in every location is the top-level `exclude` array ([customization discovery](https://antigravity.google/docs/customization-discovery/)). `agy-smart` writes that array with skill folder names. In matched mode it excludes scanned skills that did not match. In general mode it excludes every scanned skill. Antigravity does not support wildcard exclude patterns such as `.*`. An existing user `skills.json` keeps its other fields when the file is valid JSON; the original file is restored when `agy` exits. In the Antigravity CLI, skills in `~/.gemini/antigravity-cli/skills/` and `~/.gemini/skills/` are not hidden by manifest excludes. The IDE hook does not write this file.
+
+### Hook command path
+`agy-smart` writes an absolute hook command into `~/.gemini/config/hooks.json`. If you register the hook by hand from `hooks.example.json`, replace `/absolute/path/to/antigravity-systemone/hook.mjs` with the real path of `hook.mjs` on your machine. A relative `./hook.mjs` command fails when Antigravity starts the hook from another working directory.
 
 ### 2. Configure Your API Key
 Copy `.env.example` to `.env` and add your TypeSafe API key:
@@ -178,7 +184,7 @@ Settings can be customized via `~/.gemini/antigravity-cli/agy-smart.config.json`
 | `verbose` | `AGY_SMART_VERBOSE` | `false` | Enable detailed probability bar visualization |
 | `skillWeights` | — | `{}` | Per-skill sensitivity multipliers (`0.1` to `2.0`, e.g. `{"docker-expert": 1.3}`) |
 | `compressThreshold` | `AGY_SMART_COMPRESS_THRESHOLD` | `200` | Minimum prompt length (chars) before auto-pruning triggers |
-| `autoCompress` | `AGY_SMART_AUTO_COMPRESS` | `true` | Enable automatic prompt compression in CLI and IDE hook |
+| `autoCompress` | `AGY_SMART_AUTO_COMPRESS` | `true` | Enable automatic prompt compression in the CLI. The IDE hook does not rewrite prompts. |
 | `autoModel` | `AGY_SMART_AUTO_MODEL` | `false` | Opt-in model routing by Jev effort tier with live expiry fallback |
 | `modelRouting` | — | `{ low, medium, high }` | Preferred model IDs per tier (auto-replaced if expired in `agy models`) |
 | `profile` | `AGY_SMART_PROFILE` | `"default"` | Google SDLC mode preset: `default`, `vibe`, or `prod` |
