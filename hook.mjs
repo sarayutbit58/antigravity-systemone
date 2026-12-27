@@ -1,21 +1,22 @@
 #!/usr/bin/env node
 import * as fs from "node:fs";
 import * as path from "node:path";
-import * as os from "node:os";
-import { scanSkills, queryJevRouter, inferEffortLevel, stripSlashCommands, extractModel, loadConfig, loadEnv, prunePromptTokens, estimateTokens, computeSavings, getTelemetryPath } from "./index.mjs";
+import { fileURLToPath } from "node:url";
+import { scanSkills, queryJevRouter, inferEffortLevel, stripSlashCommands, extractModel, loadConfig, loadEnv, estimateTokens, computeSavings, getTelemetryPath, resolveProfile, createSkillsConfig, isDirectRun } from "./index.mjs";
 import { saveTelemetry, extractModelFromSettings, detectActiveModelRealtime } from "./dashboard.mjs";
 
-// ponytail: PreInvocation fires on every model invocation (each tool-call cycle),
-// not once per user message. Dedup by checking if recent telemetry already has
-// the exact prompt AND stepIndex to avoid cross-conversation collision.
-export function alreadyLogged(prompt, stepIndex, telemetryPath = getTelemetryPath()) {
+export function alreadyLogged(prompt, stepIndex, telemetryPath = getTelemetryPath(), conversationId = "") {
   try {
     const arr = JSON.parse(fs.readFileSync(telemetryPath, "utf8"));
-    if (!arr.length) return false;
-    if (stepIndex !== undefined && stepIndex >= 0) {
-      return arr.slice(0, 10).some((e) => (e.stepIndex === stepIndex || (stepIndex === 0 && e.stepIndex === undefined)) && e.prompt === prompt);
-    }
-    return arr[0]?.prompt === prompt;
+    if (!Array.isArray(arr) || !arr.length) return false;
+    return arr.some((e) => {
+      if (!e || e.prompt !== prompt) return false;
+      if (conversationId && e.conversationId && e.conversationId !== conversationId) return false;
+      if (stepIndex !== undefined && stepIndex >= 0) {
+        return e.stepIndex === stepIndex || (stepIndex === 0 && e.stepIndex === undefined);
+      }
+      return true;
+    });
   } catch { return false; }
 }
 
@@ -48,12 +49,13 @@ async function main() {
   try {
     const data = JSON.parse(inputStr || "{}");
     const transcriptPath = data.transcriptPath;
+    const conversationId = typeof data.conversationId === "string" ? data.conversationId : "";
+    const workspaceRoot = (Array.isArray(data.workspacePaths) && data.workspacePaths[0]) || data.cwd || process.cwd();
 
     if (transcriptPath && fs.existsSync(transcriptPath)) {
       const content = fs.readFileSync(transcriptPath, "utf8");
       const lines = content.trim().split("\n");
 
-      // Find the most recent USER_INPUT line, previous prompt, and any model changes
       let lastUserPrompt = "";
       let lastRawPrompt = "";
       let prevUserPrompt = "";
@@ -67,7 +69,6 @@ async function main() {
         try { step = JSON.parse(line); } catch { step = null; }
         if (step?.source === "MODEL") continue;
 
-        // Check for settings changes (e.g. <USER_SETTINGS_CHANGE> Model Selection ... </USER_SETTINGS_CHANGE>)
         if (!transcriptModel) {
           const lineContent = (step && typeof step.content === "string") ? step.content : line;
           if (/model\s*selection/i.test(lineContent)) {
@@ -79,16 +80,17 @@ async function main() {
           }
         }
 
-        if (step?.type === "USER_INPUT" && step?.content) {
-          const raw = step.content;
-          // Extract from <USER_REQUEST> if present
-          const m = raw.match(/<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/);
-          const rawText = (m ? m[1] : raw).trim();
+        const rawCandidate = (step?.type === "USER_INPUT" && step?.content)
+          ? step.content
+          : (typeof step?.content === "string" && /<USER_REQUEST>/.test(step.content) ? step.content : "");
+        if (rawCandidate) {
+          const m = rawCandidate.match(/<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/);
+          const rawText = (m ? m[1] : rawCandidate).trim();
           const text = stripSlashCommands(rawText);
           if (!lastUserPrompt) {
             lastRawPrompt = rawText;
             lastUserPrompt = text;
-            lastStepIndex = typeof step.step_index === "number" ? step.step_index : i;
+            lastStepIndex = typeof step.step_index === "number" ? step.step_index : -1;
           } else if (!prevUserPrompt && text !== lastUserPrompt) {
             prevUserPrompt = text;
             if (transcriptModel) break;
@@ -96,36 +98,32 @@ async function main() {
         }
       }
 
-      if (lastUserPrompt && !alreadyLogged(lastUserPrompt, lastStepIndex)) {
-        const skills = scanSkills();
-        const cfg = loadConfig();
-        const threshold = cfg.compressThreshold ?? 200;
-        const autoCompress = cfg.autoCompress !== false;
-        const shouldCompress = autoCompress && typeof lastUserPrompt === "string" && lastUserPrompt.length >= threshold;
+      if (!lastUserPrompt && typeof data.lastUserInput === "string" && data.lastUserInput.trim()) {
+        lastRawPrompt = data.lastUserInput.trim();
+        lastUserPrompt = stripSlashCommands(lastRawPrompt);
+        lastStepIndex = typeof data.invocationNum === "number" ? data.invocationNum : -1;
+      }
 
-        const [result, effortResult, compRes] = await Promise.all([
+      if (lastUserPrompt && !alreadyLogged(lastUserPrompt, lastStepIndex, getTelemetryPath(), conversationId)) {
+        const skills = scanSkills(workspaceRoot);
+        const cfg = resolveProfile(loadConfig().profile, loadConfig());
+
+        const [result, effortResult] = await Promise.all([
           queryJevRouter(lastUserPrompt, skills, cfg, undefined, prevUserPrompt),
           inferEffortLevel(lastUserPrompt, { timeoutMs: cfg.timeoutMs, prevContext: prevUserPrompt }),
-          shouldCompress ? prunePromptTokens(lastUserPrompt, { compressThreshold: threshold }) : null,
         ]);
 
-        const rawTok = estimateTokens(lastUserPrompt);
-        const compTokensSaved = compRes ? (compRes.tokensSaved ?? compRes.compressionTokensSaved ?? 0) : 0;
-        const rawTokens = compRes ? (compRes.rawTokens ?? rawTok) : rawTok;
-        const compressedTokens = compRes ? (compRes.compressedTokens ?? rawTok) : rawTok;
-        const compRatio = compRes ? (compRes.compressionRatio ?? 0) : 0;
-        const compLatency = compRes ? (compRes.latencyMs ?? 0) : 0;
-
+        const rawTokens = estimateTokens(lastUserPrompt);
         const skillTokensSaved = computeSavings(skills, result);
-        const combinedTokensSaved = skillTokensSaved + compTokensSaved;
         const hasPromptSlash = /^\s*\/(?:model|mode|m)\s+([^\s]+)/i.test(lastRawPrompt);
         const promptModel = hasPromptSlash ? extractModel([], lastRawPrompt, "") : "";
         const explicitModel = (data.modelName && typeof data.modelName === "string" && data.modelName.toLowerCase() !== "auto") ? data.modelName : "";
-        const detectedModel = promptModel || transcriptModel || explicitModel || detectActiveModelRealtime() || "unknown";
+        const detectedModel = promptModel || transcriptModel || explicitModel || extractTranscriptModel(lines) || "unknown";
         saveTelemetry({
           schemaVersion: 2,
           id: `ide-${Date.now()}`,
           timestamp: Date.now(),
+          conversationId,
           stepIndex: lastStepIndex,
           prompt: lastUserPrompt,
           model: detectedModel,
@@ -137,47 +135,47 @@ async function main() {
           totalSkills: skills.length,
           skillTokensSaved,
           rawTokens,
-          compressedTokens,
-          compressionTokensSaved: compTokensSaved,
-          compressionRatio: compRatio,
-          compressionLatencyMs: compLatency,
-          tokensSaved: combinedTokensSaved,
+          compressedTokens: rawTokens,
+          compressionTokensSaved: 0,
+          compressionRatio: 0,
+          compressionLatencyMs: 0,
+          tokensSaved: skillTokensSaved,
           status: result.error ? "error" : (result.matchedSkills.length > 0 ? "specialized" : "general_mode"),
           probabilities: result.probabilities,
           rawProbabilities: result.rawProbabilities || {},
           error: result.error
         });
 
-        const injectSteps = [
-          { ephemeralMessage: `[Jev System 1] Reasoning effort enforced: ${effortResult.effort.toUpperCase()} (score: ${effortResult.score.toFixed(2)})` }
-        ];
-        if (compTokensSaved > 0) {
-          injectSteps.push({ ephemeralMessage: `[Jev System 1] Context Compressor pruned ${compTokensSaved} tokens (${(compRatio * 100).toFixed(1)}% reduction)` });
+        if (!result.error) {
+          try { createSkillsConfig(workspaceRoot, result.matchedSkills); } catch { /* keep hook alive */ }
         }
 
-        outputData = { injectSteps };
+        const injectSteps = [];
+        if (!effortResult.error) {
+          injectSteps.push({
+            systemMessage: {
+              systemMessage: `[agy-smart] Inferred reasoning effort: ${effortResult.effort} (score: ${effortResult.score.toFixed(2)}). The hook cannot change the IDE effort setting.`,
+            },
+          });
+        }
+        if (!result.error) {
+          const label = result.matchedSkills.length
+            ? `Wrote .agents/skills.json include_only for: ${result.matchedSkills.join(", ")}`
+            : "Wrote .agents/skills.json to exclude scanned skills for this turn";
+          injectSteps.push({ systemMessage: { systemMessage: `[agy-smart] ${label}` } });
+        }
+
+        outputData = injectSteps.length ? { injectSteps } : {};
       }
     }
   } catch (err) {
     // Non-critical: hooks must not crash Antigravity
   }
 
-  // Antigravity hook expects JSON on stdout
   process.stdout.write(JSON.stringify(outputData || {}));
 }
 
-// ponytail: auto-run guard - only read stdin and execute when invoked directly as CLI hook script
-const currentFilePath = new URL(import.meta.url).pathname;
-const invokedRaw = process.argv[1]?.replace(/\\/g, "/");
-const stripDrive = (p) => p.replace(/^[A-Za-z]:/, "");
-let isMainEntry = !!invokedRaw && currentFilePath.endsWith(stripDrive(invokedRaw));
-if (!isMainEntry && invokedRaw) {
-  try {
-    const realInvoked = fs.realpathSync(invokedRaw).replace(/\\/g, "/");
-    isMainEntry = currentFilePath.endsWith(stripDrive(realInvoked));
-  } catch { /* ignore: not the main entry */ }
-}
-if (isMainEntry) {
+if (isDirectRun(import.meta.url)) {
   main().catch(() => {
     process.stdout.write(JSON.stringify({}));
   });

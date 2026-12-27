@@ -7,6 +7,25 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 
+export function isDirectRun(metaUrl, argv1 = process.argv[1]) {
+  if (!argv1) return false;
+  try {
+    return fs.realpathSync(argv1) === fs.realpathSync(fileURLToPath(metaUrl));
+  } catch {
+    return false;
+  }
+}
+
+export function getTypesafeUrl() {
+  return process.env.TYPESAFE_API_URL || "https://api.typesafe.ai/v1/systemone";
+}
+
+export const AGY_SUBCOMMANDS = new Set([
+  "acp", "agents", "agent", "agentview", "changelog", "conversations", "help",
+  "install", "login", "logout", "mcp", "mic-serve", "models", "plugin", "plugins",
+  "remote-control", "server", "update", "usage",
+]);
+
 // ponytail: single-file zero-dependency wrapper for Antigravity CLI with TypeSafe Jev routing
 
 // ─── .env loader ────────────────────────────────────────────────────────────
@@ -88,7 +107,10 @@ export function loadConfig() {
   const configPath = getConfigPath();
   let file = {};
   if (fs.existsSync(configPath)) {
-    try { file = JSON.parse(fs.readFileSync(configPath, "utf8")); } catch { /* ignore */ }
+    try { file = JSON.parse(fs.readFileSync(configPath, "utf8")); } catch (err) {
+      console.error(`agy-smart: ignoring corrupt config ${configPath}: ${err.message}`);
+      file = {};
+    }
   }
 
   const fileRouting = (file.modelRouting && typeof file.modelRouting === "object" && !Array.isArray(file.modelRouting))
@@ -101,9 +123,9 @@ export function loadConfig() {
 
   // ponytail: env vars override file values; file values override defaults
   return {
-    threshold: num(process.env.AGY_SMART_THRESHOLD) ?? file.threshold ?? DEFAULTS.threshold,
-    timeoutMs: num(process.env.AGY_SMART_TIMEOUT_MS) ?? file.timeoutMs ?? DEFAULTS.timeoutMs,
-    maxSkills: num(process.env.AGY_SMART_MAX_SKILLS)  ?? file.maxSkills ?? DEFAULTS.maxSkills,
+    threshold: clampNum(num(process.env.AGY_SMART_THRESHOLD) ?? file.threshold ?? DEFAULTS.threshold, 0.05, 0.95, DEFAULTS.threshold),
+    timeoutMs: clampNum(num(process.env.AGY_SMART_TIMEOUT_MS) ?? file.timeoutMs ?? DEFAULTS.timeoutMs, 200, 10000, DEFAULTS.timeoutMs, true),
+    maxSkills: clampNum(num(process.env.AGY_SMART_MAX_SKILLS)  ?? file.maxSkills ?? DEFAULTS.maxSkills, 1, 20, DEFAULTS.maxSkills, true),
     verbose:   bool(process.env.AGY_SMART_VERBOSE)    ?? file.verbose   ?? DEFAULTS.verbose,
     skillWeights: typeof file.skillWeights === "object" && file.skillWeights !== null ? file.skillWeights : DEFAULTS.skillWeights,
     compressThreshold: num(process.env.AGY_SMART_COMPRESS_THRESHOLD) ?? (typeof file.compressThreshold === "number" && Number.isFinite(file.compressThreshold) ? file.compressThreshold : undefined) ?? DEFAULTS.compressThreshold,
@@ -119,8 +141,20 @@ export function loadConfig() {
   };
 }
 
-function num(v)  { return v != null ? Number(v) || undefined : undefined; }
-function bool(v) { return v != null ? v === "true" || v === "1" : undefined; }
+function num(v)  { return v != null && v !== "" && Number.isFinite(Number(v)) ? Number(v) : undefined; }
+function bool(v) {
+  if (v == null) return undefined;
+  const s = String(v).trim().toLowerCase();
+  if (s === "true" || s === "1") return true;
+  if (s === "false" || s === "0") return false;
+  return undefined;
+}
+function clampNum(value, min, max, fallback, round = false) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return fallback;
+  const clamped = Math.min(max, Math.max(min, n));
+  return round ? Math.round(clamped) : clamped;
+}
 
 /** @param {Partial<{ threshold: number, timeoutMs: number, maxSkills: number, verbose: boolean, skillWeights: Record<string, number>, compressThreshold: number, autoCompress: boolean }>} updates */
 export function saveConfig(updates = {}) {
@@ -149,6 +183,7 @@ export function saveConfig(updates = {}) {
   }
 
   const merged = {
+    ...file,
     threshold: typeof updates.threshold === "number" && Number.isFinite(updates.threshold)
       ? Math.min(Math.max(Number(updates.threshold), 0.05), 0.95)
       : (file.threshold ?? DEFAULTS.threshold),
@@ -456,7 +491,7 @@ export function injectModelArg(agyArgs, routedModel, rawPrompt = "") {
   if (!routedModel) return [...agyArgs];
   if (/^\s*\/(?:model|mode|m)\s+[^\s]+/i.test(rawPrompt || "")) return [...agyArgs];
   for (const a of agyArgs) {
-    if (a === "--model" || a === "-m" || a.startsWith("--model=")) return [...agyArgs];
+    if (a === "--model" || a === "-m" || a.startsWith("--model=") || a.startsWith("-m=")) return [...agyArgs];
   }
   return [...agyArgs, "--model", routedModel];
 }
@@ -656,9 +691,13 @@ export function parseFlags(argv) {
   const agyArgs = [];
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
+    if (arg === "--") {
+      agyArgs.push(...argv.slice(i));
+      break;
+    }
     if (arg === "--verbose") { verbose = true; continue; }
     if (arg === "--dry-run")  { dryRun  = true; continue; }
-    if (arg === "--dashboard" || arg === "dashboard") { dashboard = true; continue; }
+    if (arg === "--dashboard") { dashboard = true; continue; }
     if (arg === "--compress") { compress = true; continue; }
     if (arg === "--auto-model") { autoModel = true; continue; }
     if (arg === "--no-cache") { noCache = true; continue; }
@@ -903,6 +942,7 @@ export function extractModel(args = [], rawPrompt = "", fallback = "gemini-3-8-f
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
     if (a.startsWith("--model=")) return a.slice(8).trim().toLowerCase();
+    if (a.startsWith("-m=")) return a.slice(3).trim().toLowerCase();
     if (a === "--model" || a === "-m") {
       if (i + 1 < args.length && !args[i + 1].startsWith("-")) {
         return args[i + 1].trim().toLowerCase();
@@ -921,18 +961,13 @@ export function extractModel(args = [], rawPrompt = "", fallback = "gemini-3-8-f
  * @param {"low" | "medium" | "high"} effort
  * @returns {string[]}
  */
+export function hasExplicitEffort(agyArgs) {
+  return agyArgs.some((a) => a === "--effort" || a.startsWith("--effort="));
+}
+
 export function injectEffortArg(agyArgs, effort) {
-  const filtered = [];
-  for (let i = 0; i < agyArgs.length; i++) {
-    const a = agyArgs[i];
-    if (a === "--effort") {
-      i++; // skip manually passed effort value
-      continue;
-    }
-    if (a.startsWith("--effort=")) continue;
-    filtered.push(a);
-  }
-  return [...filtered, "--effort", effort];
+  if (hasExplicitEffort(agyArgs)) return [...agyArgs];
+  return [...agyArgs, "--effort", effort];
 }
 
 // ─── Skill scanner ──────────────────────────────────────────────────────────
@@ -941,10 +976,33 @@ export function injectEffortArg(agyArgs, effort) {
  */
 
 /** @returns {SkillInfo[]} */
+function workspaceSkillRoots(workspaceRoot) {
+  const roots = [];
+  let dir = path.resolve(workspaceRoot);
+  while (true) {
+    roots.push(path.join(dir, ".agents", "skills"));
+    if (fs.existsSync(path.join(dir, ".git")) || fs.existsSync(path.join(dir, ".jj"))) break;
+    const parent = path.dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  return roots;
+}
+
+export function skillDirName(skill) {
+  if (skill?.dirPath) return path.basename(skill.dirPath);
+  return skill?.name || "";
+}
+
+export function resolveSkillDirNames(matchedNames, skills = scanSkills()) {
+  const byName = new Map(skills.map((s) => [s.name, skillDirName(s)]));
+  return matchedNames.map((name) => byName.get(name) || name).filter(Boolean);
+}
+
 export function scanSkills(workspaceRoot = process.cwd()) {
   const homeDir = os.homedir();
   const searchRoots = [
-    path.join(workspaceRoot, ".agents", "skills"),
+    ...workspaceSkillRoots(workspaceRoot),
     path.join(homeDir, ".agents", "skills"),
     path.join(homeDir, ".gemini", "config", "skills"),
   ];
@@ -1071,7 +1129,7 @@ export async function queryJevRouter(userPrompt, skills, config, apiKey = proces
   const timer = setTimeout(() => controller.abort(), config.timeoutMs);
 
   try {
-    const res = await fetch("https://api.typesafe.ai/v1/systemone", {
+    const res = await fetch(getTypesafeUrl(), {
       method: "POST",
       headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
       signal: controller.signal,
@@ -1165,7 +1223,7 @@ export async function inferEffortLevel(prompt, options = {}) {
   const timer = setTimeout(() => controller.abort(), timeoutMs);
 
   try {
-    const res = await fetch("https://api.typesafe.ai/v1/systemone", {
+    const res = await fetch(getTypesafeUrl(), {
       method: "POST",
       headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
       signal: controller.signal,
@@ -1213,16 +1271,19 @@ export function createSkillsConfig(workspaceRoot, matchedSkills) {
   const originalContent = fs.existsSync(skillsJsonPath) ? fs.readFileSync(skillsJsonPath, "utf8") : null;
   fs.mkdirSync(agentsDir, { recursive: true });
 
-  const configContent = matchedSkills.length > 0
+  const skills = scanSkills(workspaceRoot);
+  const includeOnly = resolveSkillDirNames(matchedSkills, skills);
+  const excludeNames = skills.map(skillDirName).filter(Boolean);
+  const configContent = includeOnly.length > 0
     ? { entries: [
-        { path: "~/.gemini/config/skills", include_only: matchedSkills },
-        { path: "~/.agents/skills",        include_only: matchedSkills },
-        { path: ".agents/skills",          include_only: matchedSkills },
+        { path: "~/.gemini/config/skills", include_only: includeOnly },
+        { path: "~/.agents/skills",        include_only: includeOnly },
+        { path: ".agents/skills",          include_only: includeOnly },
       ]}
     : { entries: [
-        { path: "~/.gemini/config/skills", exclude: [".*"] },
-        { path: "~/.agents/skills",        exclude: [".*"] },
-        { path: ".agents/skills",          exclude: [".*"] },
+        { path: "~/.gemini/config/skills", exclude: excludeNames },
+        { path: "~/.agents/skills",        exclude: excludeNames },
+        { path: ".agents/skills",          exclude: excludeNames },
       ]};
 
   fs.writeFileSync(skillsJsonPath, JSON.stringify(configContent, null, 2), "utf8");
@@ -1654,7 +1715,7 @@ export async function queryJevCompressor(text, options = {}) {
   const timer = setTimeout(() => controller.abort(), timeoutMs);
 
   try {
-    const res = await fetch("https://api.typesafe.ai/v1/systemone", {
+    const res = await fetch(getTypesafeUrl(), {
       method: "POST",
       headers: {
         Authorization: `Bearer ${apiKey}`,
@@ -1754,7 +1815,12 @@ export function ensureHookRegistered() {
   if (fs.existsSync(hooksPath)) {
     try {
       hooks = JSON.parse(fs.readFileSync(hooksPath, "utf8"));
-    } catch { hooks = {}; }
+    } catch {
+      const backupPath = `${hooksPath}.corrupt-${Date.now()}.json`;
+      try { fs.copyFileSync(hooksPath, backupPath); } catch { /* ignore */ }
+      console.error(`agy-smart: refusing to overwrite corrupt hooks file (backed up to ${backupPath})`);
+      return false;
+    }
   }
 
   const desiredCommand = `node "${hookScript}"`;
@@ -1764,7 +1830,7 @@ export function ensureHookRegistered() {
     !existing ||
     !existing.enabled ||
     !existing.PreInvocation ||
-    !existing.PreInvocation.some((h) => h.command && (h.command === desiredCommand || h.command.includes("hook.mjs")))
+    !existing.PreInvocation.some((h) => h.command && h.command === desiredCommand)
   ) {
     hooks["agy-smart-router"] = {
       enabled: true,
@@ -1905,7 +1971,15 @@ export async function runEval(evalPath, cfg = loadConfig(), options = {}) {
   const resolved = path.isAbsolute(evalPath)
     ? evalPath
     : (fs.existsSync(evalPath) ? path.resolve(evalPath) : path.join(currentDir, evalPath));
-  const spec = JSON.parse(fs.readFileSync(resolved, "utf8"));
+  if (!fs.existsSync(resolved)) {
+    throw new Error(`Eval file not found: ${resolved}`);
+  }
+  let spec;
+  try {
+    spec = JSON.parse(fs.readFileSync(resolved, "utf8"));
+  } catch (err) {
+    throw new Error(`Eval file is not valid JSON: ${err.message}`);
+  }
   const items = Array.isArray(spec) ? spec : (Array.isArray(spec.cases) ? spec.cases : []);
   const skills = options.skills || scanSkills();
   const routeFn = options.routeFn || ((p) => queryJevRouter(p, skills, { ...cfg, noCache: true }));
@@ -1963,17 +2037,39 @@ async function run() {
   const cfg = resolveProfile(flagProfile || baseCfg.profile, { ...baseCfg, noCache });
 
   if (evalPath) {
-    const { summary } = await runEval(evalPath, cfg);
-    process.exitCode = summary.passed ? 0 : 1;
+    try {
+      const { summary } = await runEval(evalPath, cfg);
+      process.exitCode = summary.passed ? 0 : 1;
+    } catch (err) {
+      console.error(`agy-smart: ${err.message}`);
+      process.exitCode = 1;
+    }
     return;
   }
-
-  // Ensure PreInvocation lifecycle hook is active for interactive sessions
-  ensureHookRegistered();
 
   const isVerbose = flagVerbose || cfg.verbose;
   const rawPrompt = extractRawUserPrompt(agyArgs);
   const prompt = extractUserPrompt(agyArgs);
+  const firstPositional = agyArgs.find((a) => a && !a.startsWith("-"));
+  if (firstPositional && AGY_SUBCOMMANDS.has(firstPositional)) {
+    if (dryRun) {
+      console.log(`[dry-run] Effective args: ${agyArgs.join(" ")}`);
+      console.log("[dry-run] Exiting without launching agy.");
+      return;
+    }
+    const child = spawn(process.platform === "win32" ? "agy.exe" : "agy", agyArgs, {
+      stdio: "inherit",
+      shell: false,
+    });
+    child.on("error", (err) => {
+      console.error(`Failed to spawn Antigravity CLI (agy): ${err.message}`);
+      process.exit(1);
+    });
+    child.on("exit", (code) => process.exit(code ?? 0));
+    return;
+  }
+
+  if (!dryRun) ensureHookRegistered();
   const explicitModel = extractModel(agyArgs, rawPrompt, "");
   const useAutoModel = Boolean(flagAutoModel || cfg.autoModel);
   let effectiveAgyArgs = [...agyArgs];
@@ -2032,8 +2128,10 @@ async function run() {
       queryJevRouter(prunedPromptText, skills, cfg, undefined, prevPrompt),
       (useAutoModel && !explicitModel) ? refreshModelCache({ force: noCache }) : Promise.resolve(null),
     ]);
-    effectiveAgyArgs = injectEffortArg(effectiveAgyArgs, effortResult.effort);
-    const liveRoute = (useAutoModel && !explicitModel)
+    if (!effortResult.error) {
+      effectiveAgyArgs = injectEffortArg(effectiveAgyArgs, effortResult.effort);
+    }
+    const liveRoute = (useAutoModel && !explicitModel && !effortResult.error)
       ? resolveRoutedModelLive(effortResult.effort, cfg, modelCache)
       : { model: "", expiredFrom: null };
     const routedModel = liveRoute.model;
@@ -2146,16 +2244,6 @@ function printProbabilities(probs, threshold) {
 }
 
 // ── Auto-run guard ──
-const currentFilePath = new URL(import.meta.url).pathname;
-const invokedRaw = process.argv[1]?.replace(/\\/g, "/");
-const stripDrive = (p) => p.replace(/^[A-Za-z]:/, "");
-let isMainEntry = !!invokedRaw && currentFilePath.endsWith(stripDrive(invokedRaw));
-if (!isMainEntry && invokedRaw) {
-  try {
-    const realInvoked = fs.realpathSync(invokedRaw).replace(/\\/g, "/");
-    isMainEntry = currentFilePath.endsWith(stripDrive(realInvoked));
-  } catch { /* ignore: not the main entry */ }
-}
-if (isMainEntry) {
+if (isDirectRun(import.meta.url)) {
   run().catch((err) => { console.error("Fatal error:", err); process.exit(1); });
 }

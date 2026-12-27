@@ -132,7 +132,8 @@ console.log("🧪 Running agy-smart verification tests (live-only mode)...\n");
     // General mode
     const gen = createSkillsConfig(tmpDir, []);
     const genJson = JSON.parse(fs.readFileSync(gen.skillsJsonPath, "utf8"));
-    assert.deepEqual(genJson.entries[0].exclude, [".*"]);
+    assert.ok(Array.isArray(genJson.entries[0].exclude));
+    assert.equal(genJson.entries[0].exclude.includes(".*"), false);
     restoreSkillsConfig(gen.skillsJsonPath, gen.originalContent);
 
     console.log("  ✓ createSkillsConfig & restoreSkillsConfig");
@@ -227,17 +228,17 @@ console.log("🧪 Running agy-smart verification tests (live-only mode)...\n");
   assert.deepEqual(injectEffortArg(["-p", "hello"], "high"), ["-p", "hello", "--effort", "high"]);
   assert.deepEqual(injectEffortArg(["-i", "prompt"], "low"), ["-i", "prompt", "--effort", "low"]);
 
-  // Case 2: Forces System One effort over manual --effort flags (Jev authority)
-  assert.deepEqual(injectEffortArg(["-p", "hello", "--effort", "low"], "high"), ["-p", "hello", "--effort", "high"]);
-  assert.deepEqual(injectEffortArg(["-p", "hello", "--effort=medium"], "high"), ["-p", "hello", "--effort", "high"]);
+  // Case 2: Preserves an explicit --effort flag
+  assert.deepEqual(injectEffortArg(["-p", "hello", "--effort", "low"], "high"), ["-p", "hello", "--effort", "low"]);
+  assert.deepEqual(injectEffortArg(["-p", "hello", "--effort=medium"], "high"), ["-p", "hello", "--effort=medium"]);
 
-  // Case 3: Preserves manual --model while overriding --effort
+  // Case 3: Preserves manual --model and explicit --effort
   assert.deepEqual(
     injectEffortArg(["--model", "claude-3-7-sonnet", "-p", "hello", "--effort", "low"], "medium"),
-    ["--model", "claude-3-7-sonnet", "-p", "hello", "--effort", "medium"]
+    ["--model", "claude-3-7-sonnet", "-p", "hello", "--effort", "low"]
   );
 
-  console.log("  ✓ injectEffortArg (enforces System One effort & preserves selected --model)");
+  console.log("  ✓ injectEffortArg (injects effort when missing and preserves explicit --effort/--model)");
 }
 
 // ─── Test 12: extractModel detection from prompt & CLI args ─────────────────

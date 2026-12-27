@@ -4,7 +4,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import * as os from "node:os";
 import { exec } from "node:child_process";
-import { scanSkills, queryJevRouter, inferEffortLevel, loadConfig, saveConfig, loadEnv, calibrateSkills, prunePromptTokens, compressContext, estimateTokens, computeSavings, atomicWriteJson, getTelemetryPath, getAgySmartHome, refreshModelCache, readModelCache } from "./index.mjs";
+import { scanSkills, queryJevRouter, inferEffortLevel, loadConfig, saveConfig, loadEnv, calibrateSkills, prunePromptTokens, compressContext, estimateTokens, computeSavings, atomicWriteJson, getTelemetryPath, getAgySmartHome, refreshModelCache, readModelCache, isDirectRun } from "./index.mjs";
 
 loadEnv();
 
@@ -38,6 +38,8 @@ export function clearSkillsCache() {
 }
 
 // ponytail: never seed fake rows; drop legacy seed-* rows on load; never overwrite corrupt JSON with []
+const quarantinedTelemetry = new Set();
+
 function readTelemetryRaw(customPath = null) {
   const targetPath = customPath || getTelemetryPath();
   if (!fs.existsSync(targetPath)) {
@@ -54,9 +56,34 @@ function readTelemetryRaw(customPath = null) {
       targetPath,
     };
   } catch {
-    const backupPath = `${targetPath}.corrupt-${Date.now()}.json`;
-    try { fs.copyFileSync(targetPath, backupPath); } catch { /* ignore */ }
-    return { entries: [], corrupt: true, targetPath };
+    if (!quarantinedTelemetry.has(targetPath)) {
+      const backupPath = `${targetPath}.corrupt-${Date.now()}.json`;
+      try { fs.copyFileSync(targetPath, backupPath); } catch { /* ignore */ }
+      try { fs.renameSync(targetPath, `${targetPath}.quarantine`); } catch { /* ignore */ }
+      quarantinedTelemetry.add(targetPath);
+    }
+    return { entries: [], corrupt: false, targetPath };
+  }
+}
+
+function withTelemetryLock(targetPath, fn) {
+  const lockPath = `${targetPath}.lock`;
+  fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+  const started = Date.now();
+  while (true) {
+    try {
+      fs.writeFileSync(lockPath, String(process.pid), { flag: "wx" });
+      break;
+    } catch (err) {
+      if (err.code !== "EEXIST" || Date.now() - started > 5000) throw err;
+      const waitUntil = Date.now() + 15;
+      while (Date.now() < waitUntil) { /* brief sync backoff */ }
+    }
+  }
+  try {
+    return fn();
+  } finally {
+    try { fs.unlinkSync(lockPath); } catch { /* ignore */ }
   }
 }
 
@@ -65,9 +92,13 @@ function getTelemetry(customPath = null) {
 }
 
 export function saveTelemetry(entry, customPath = null) {
+  const targetPath = customPath || getTelemetryPath();
+  return withTelemetryLock(targetPath, () => saveTelemetryUnlocked(entry, targetPath));
+}
+
+function saveTelemetryUnlocked(entry, customPath = null) {
   const { entries, corrupt, targetPath } = readTelemetryRaw(customPath);
   if (corrupt) {
-    // Refuse to overwrite a corrupted file so history is never silently replaced with a single row
     return false;
   }
   entries.unshift(entry);
@@ -90,7 +121,8 @@ export function saveTelemetry(entry, customPath = null) {
 
 export function telemetryToCsv(logs) {
   const esc = (v) => {
-    const s = String(v ?? "");
+    let s = String(v ?? "");
+    if (/^[=+\-@]/.test(s)) s = `'${s}`;
     return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
   };
   const header = ["id", "timestamp", "model", "profile", "effort", "status", "latencyMs", "matchedSkills", "skillTokensSaved", "compressionTokensSaved", "combinedTokensSaved", "combinedCostSavedUsd", "prompt"];
@@ -148,9 +180,7 @@ export function resolveModelPricing(modelName = "") {
   if (matchedId) return { ...MODEL_PRICING_CATALOG[matchedId] };
 
   // Preserve unknown real model names (e.g. Gemini Neon, Gemini Helium, Carbon, Hydrogen, Orchestrator)
-  const fallbackId = /neon|carbon|orchestrator/.test(norm) ? "gemini-3-1-pro" : "gemini-3-8-flash";
-  const base = MODEL_PRICING_CATALOG[fallbackId];
-  return { ...base, name: rawName };
+  return { id: "unknown", name: rawName || "Unknown model", provider: "Unknown", inputPerM: 0, outputPerM: 0, isUnknown: true };
 }
 
 // ponytail: robustly extract chosen model name from <USER_SETTINGS_CHANGE> across all depths, whitespace & formats
@@ -304,6 +334,7 @@ export function normalizeEntry(l, defaultTotalSkills = 54) {
 
   return {
     ...l,
+    latencyMs: Number(l.latencyMs) || 0,
     legacy: (l.schemaVersion ?? 1) < 2,
     isError,
     model: modelKey,
@@ -397,7 +428,7 @@ function calculateMetrics(logs, totalSkills = 54, customBrainDir = null) {
       continue;
     }
 
-    totalLatency += row.latencyMs || 0;
+    totalLatency += Number(row.latencyMs) || 0;
     latencyCount++;
 
     totalSkillSaved += row.skillTokensSaved;
@@ -559,11 +590,18 @@ export function createDashboardServer(options = {}) {
   }
 
   const server = http.createServer(async (req, res) => {
-    const url = new URL(req.url, `http://${req.headers.host}`);
+    let url;
+    try {
+      url = new URL(req.url, `http://${req.headers.host || "127.0.0.1"}`);
+    } catch {
+      res.writeHead(400, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "Invalid request URL" }));
+      return;
+    }
 
-    // Localhost-only Origin guard for state-changing POST requests
     const origin = req.headers.origin;
-    const isAllowedOrigin = !origin || /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(origin);
+    const boundPort = server.address()?.port;
+    const isAllowedOrigin = !origin || origin === `http://localhost:${boundPort}` || origin === `http://127.0.0.1:${boundPort}`;
     if (origin && isAllowedOrigin) {
       res.setHeader("Access-Control-Allow-Origin", origin);
       res.setHeader("Vary", "Origin");
@@ -867,7 +905,7 @@ export function createDashboardServer(options = {}) {
 
           const skillTokensSaved = computeSavings(skills, result);
           const costSaved = ((skillTokensSaved / 1_000_000) * pricing.inputPerM).toFixed(4);
-          const compSavedActual = result.error ? 0 : compressionTokensSaved;
+          const compSavedActual = compressionTokensSaved;
           const compressionCostSavedUsd = ((compSavedActual / 1_000_000) * pricing.inputPerM).toFixed(4);
           const combinedTokensSaved = skillTokensSaved + compSavedActual;
           const combinedCostSavedUsd = ((combinedTokensSaved / 1_000_000) * pricing.inputPerM).toFixed(4);
@@ -891,7 +929,7 @@ export function createDashboardServer(options = {}) {
             rawTokens,
             compressedTokens,
             compressionTokensSaved: compSavedActual,
-            compressionRatio: result.error ? 0 : compressionRatio,
+            compressionRatio,
             compressionLatencyMs,
             compressionCostSavedUsd,
             combinedTokensSaved,
@@ -923,7 +961,7 @@ export function createDashboardServer(options = {}) {
             skillCostSavedUsd: costSaved,
             rawTokens,
             compressedTokens,
-            compressionTokensSaved,
+            compressionTokensSaved: compSavedActual,
             compressionRatio,
             compressionLatencyMs,
             compressionCostSavedUsd,
@@ -2631,7 +2669,7 @@ function renderDashboardHtml() {
           return \`
             <div>
               <div class="d-flex justify-content-between small mb-1">
-                <span class="mono fw-bold text-light">\${name}</span>
+                <span class="mono fw-bold text-light">\${escapeHtml(name)}</span>
                 <span class="text-secondary mono">\${count} hits</span>
               </div>
               <div class="prob-bar">
@@ -2706,9 +2744,9 @@ function renderDashboardHtml() {
               <td class="mono small text-secondary">\${timeStr}</td>
               <td><span class="badge \${badgeColor} mono x-small text-truncate" style="max-width: 135px;" title="\${safeModelName}">\${safeModelName}</span></td>
               <td class="text-truncate" style="max-width: 260px;" title="\${safePrompt}">\${safePrompt}</td>
-              <td class="text-center"><span class="badge \${effBadgeClass} mono x-small">\${eff.toUpperCase()}</span></td>
+              <td class="text-center"><span class="badge \${effBadgeClass} mono x-small">\${escapeHtml(eff.toUpperCase())}</span></td>
               <td>\${compBadge}\${skillsHtml}</td>
-              <td class="mono text-end \${l.latencyMs < 1000 ? 'text-success' : 'text-warning'}">\${l.latencyMs}ms</td>
+              <td class="mono text-end \${Number(l.latencyMs) < 1000 ? 'text-success' : 'text-warning'}">\${escapeHtml(String(l.latencyMs ?? 0))}ms</td>
               <td class="mono text-end text-info">+\${tokSavedTotal.toLocaleString()}</td>
               <td class="mono text-end text-success fw-bold">\${costDisplay}</td>
             </tr>
@@ -2795,7 +2833,7 @@ function renderDashboardHtml() {
 
         const skillsList = document.getElementById('liveSkillsList');
         if (data.matchedSkills && data.matchedSkills.length > 0) {
-          skillsList.innerHTML = data.matchedSkills.map(s => \`<span class="badge badge-skill me-1 mb-1">\${s}</span>\`).join('');
+          skillsList.innerHTML = data.matchedSkills.map(s => \`<span class="badge badge-skill me-1 mb-1">\${escapeHtml(s)}</span>\`).join('');
         } else {
           skillsList.innerHTML = '<span class="badge badge-general">General Mode (Zero tokens wasted)</span>';
         }
@@ -3123,8 +3161,6 @@ export function startDashboardWithFallback(startPort = PORT) {
 }
 
 // Auto-run if executed directly
-const currentFilePath = new URL(import.meta.url).pathname;
-const invokedPath = process.argv[1]?.replace(/\\/g, "/");
-if (invokedPath && currentFilePath.endsWith(invokedPath.replace(/^[A-Za-z]:/, ""))) {
+if (isDirectRun(import.meta.url)) {
   startDashboardWithFallback();
 }
