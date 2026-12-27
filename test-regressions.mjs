@@ -20,6 +20,7 @@ import {
 } from "./index.mjs";
 import { alreadyLogged } from "./hook.mjs";
 import {
+  isDashboardOrigin,
   resolveModelPricing,
   telemetryToCsv,
   saveTelemetry,
@@ -267,6 +268,14 @@ console.log("Running confirmed-bug regression checks...\n");
   assert.equal(getTypesafeUrl(), "https://api.typesafe.ai/v1/systemone");
   process.env.TYPESAFE_API_URL = prev;
   console.log("  ✓ named models stay priced and non-loopback API URLs are ignored");
+}
+
+{
+  assert.equal(isDashboardOrigin("http://127.0.0.1", 80), true);
+  assert.equal(isDashboardOrigin("http://localhost", 80), true);
+  assert.equal(isDashboardOrigin("http://127.0.0.1:3737", 3737), true);
+  assert.equal(isDashboardOrigin("http://127.0.0.1:3738", 3737), false);
+  console.log("  ✓ dashboard origin check accepts the default HTTP port");
 }
 
 console.log("\nAll regression checks passed.");

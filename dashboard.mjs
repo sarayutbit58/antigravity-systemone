@@ -147,6 +147,19 @@ function withTelemetryLock(targetPath, fn) {
   }
 }
 
+export function isDashboardOrigin(origin, boundPort) {
+  if (!origin) return true;
+  try {
+    const parsed = new URL(origin);
+    if (parsed.protocol !== "http:") return false;
+    if (parsed.hostname !== "localhost" && parsed.hostname !== "127.0.0.1") return false;
+    const port = parsed.port ? Number(parsed.port) : 80;
+    return port === Number(boundPort);
+  } catch {
+    return false;
+  }
+}
+
 function getTelemetry(customPath = null) {
   const targetPath = customPath || getTelemetryPath();
   return withTelemetryLock(targetPath, () => readTelemetryForWrite(targetPath).entries);
@@ -678,7 +691,7 @@ export function createDashboardServer(options = {}) {
 
     const origin = req.headers.origin;
     const boundPort = server.address()?.port;
-    const isAllowedOrigin = !origin || origin === `http://localhost:${boundPort}` || origin === `http://127.0.0.1:${boundPort}`;
+    const isAllowedOrigin = isDashboardOrigin(origin, boundPort);
     if (origin && isAllowedOrigin) {
       res.setHeader("Access-Control-Allow-Origin", origin);
       res.setHeader("Vary", "Origin");
