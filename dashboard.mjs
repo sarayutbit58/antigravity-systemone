@@ -38,15 +38,19 @@ export function clearSkillsCache() {
 }
 
 // ponytail: never seed fake rows; drop legacy seed-* rows on load; never overwrite corrupt JSON with []
-const quarantinedTelemetry = new Set();
-
 function readTelemetryRaw(customPath = null) {
   const targetPath = customPath || getTelemetryPath();
   if (!fs.existsSync(targetPath)) {
     return { entries: [], corrupt: false, targetPath };
   }
+  let raw;
   try {
-    const parsed = JSON.parse(fs.readFileSync(targetPath, "utf8"));
+    raw = fs.readFileSync(targetPath, "utf8");
+  } catch {
+    return { entries: [], corrupt: true, targetPath };
+  }
+  try {
+    const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) {
       throw new Error("Telemetry root is not an array");
     }
@@ -56,24 +60,49 @@ function readTelemetryRaw(customPath = null) {
       targetPath,
     };
   } catch {
-    if (!quarantinedTelemetry.has(targetPath)) {
-      const backupPath = `${targetPath}.corrupt-${Date.now()}.json`;
-      try { fs.copyFileSync(targetPath, backupPath); } catch { /* ignore */ }
-      try { fs.renameSync(targetPath, `${targetPath}.quarantine`); } catch { /* ignore */ }
-      quarantinedTelemetry.add(targetPath);
-    }
-    return { entries: [], corrupt: false, targetPath };
+    return { entries: [], corrupt: true, targetPath, raw };
+  }
+}
+
+function preserveCorruptTelemetry(targetPath) {
+  const backupPath = `${targetPath}.corrupt-${Date.now()}-${process.pid}-${Math.random().toString(36).slice(2, 8)}.json`;
+  fs.copyFileSync(targetPath, backupPath);
+  if (!fs.existsSync(backupPath)) {
+    throw new Error("corrupt telemetry was not preserved");
+  }
+  fs.unlinkSync(targetPath);
+  return backupPath;
+}
+
+function readTelemetryForWrite(customPath = null) {
+  const current = readTelemetryRaw(customPath);
+  if (!current.corrupt) return current;
+  if (current.raw === undefined) return current;
+  try {
+    preserveCorruptTelemetry(current.targetPath);
+    return { entries: [], corrupt: false, targetPath: current.targetPath };
+  } catch {
+    return { entries: [], corrupt: true, targetPath: current.targetPath };
   }
 }
 
 function staleLock(lockPath) {
+  let raw = "";
   try {
-    const pid = Number(fs.readFileSync(lockPath, "utf8"));
-    if (!Number.isInteger(pid) || pid <= 0) return true;
+    raw = fs.readFileSync(lockPath, "utf8").trim();
+  } catch {
+    return false;
+  }
+  if (!raw) {
+    try { return Date.now() - fs.statSync(lockPath).mtimeMs > 2000; } catch { return false; }
+  }
+  const pid = Number(String(raw).split(":")[0]);
+  if (!Number.isInteger(pid) || pid <= 0) return true;
+  try {
     process.kill(pid, 0);
     return false;
-  } catch {
-    return true;
+  } catch (err) {
+    return err.code !== "EPERM";
   }
 }
 
@@ -81,29 +110,46 @@ function withTelemetryLock(targetPath, fn) {
   const lockPath = `${targetPath}.lock`;
   fs.mkdirSync(path.dirname(targetPath), { recursive: true });
   const started = Date.now();
+  const token = `${process.pid}:${Date.now()}:${Math.random().toString(36).slice(2, 8)}`;
+  const tmpPath = `${lockPath}.${token}`;
+  fs.writeFileSync(tmpPath, token, "utf8");
   while (true) {
     try {
-      fs.writeFileSync(lockPath, String(process.pid), { flag: "wx" });
+      fs.linkSync(tmpPath, lockPath);
       break;
     } catch (err) {
-      if (err.code !== "EEXIST") throw err;
-      if (staleLock(lockPath) || Date.now() - started > 5000) {
-        try { fs.unlinkSync(lockPath); } catch { /* ignore */ }
+      if (err.code !== "EEXIST") {
+        try { fs.unlinkSync(tmpPath); } catch { /* ignore */ }
+        throw err;
+      }
+      if (staleLock(lockPath)) {
+        try {
+          const seen = fs.readFileSync(lockPath, "utf8");
+          if (staleLock(lockPath) && fs.readFileSync(lockPath, "utf8") === seen) fs.unlinkSync(lockPath);
+        } catch { /* ignore */ }
         continue;
+      }
+      if (Date.now() - started > 5000) {
+        try { fs.unlinkSync(tmpPath); } catch { /* ignore */ }
+        throw new Error("telemetry lock timeout");
       }
       const waitUntil = Date.now() + 15;
       while (Date.now() < waitUntil) { /* brief sync backoff */ }
     }
   }
+  try { fs.unlinkSync(tmpPath); } catch { /* ignore */ }
   try {
     return fn();
   } finally {
-    try { fs.unlinkSync(lockPath); } catch { /* ignore */ }
+    try {
+      if (fs.readFileSync(lockPath, "utf8") === token) fs.unlinkSync(lockPath);
+    } catch { /* ignore */ }
   }
 }
 
 function getTelemetry(customPath = null) {
-  return readTelemetryRaw(customPath).entries;
+  const targetPath = customPath || getTelemetryPath();
+  return withTelemetryLock(targetPath, () => readTelemetryForWrite(targetPath).entries);
 }
 
 export function saveTelemetry(entry, customPath = null) {
@@ -111,8 +157,18 @@ export function saveTelemetry(entry, customPath = null) {
   return withTelemetryLock(targetPath, () => saveTelemetryUnlocked(entry, targetPath));
 }
 
+export function clearTelemetry(customPath = null) {
+  const targetPath = customPath || getTelemetryPath();
+  return withTelemetryLock(targetPath, () => {
+    const current = readTelemetryForWrite(targetPath);
+    if (current.corrupt) return false;
+    atomicWriteJson(targetPath, []);
+    return true;
+  });
+}
+
 function saveTelemetryUnlocked(entry, customPath = null) {
-  const { entries, corrupt, targetPath } = readTelemetryRaw(customPath);
+  const { entries, corrupt, targetPath } = readTelemetryForWrite(customPath);
   if (corrupt) {
     return false;
   }
@@ -194,7 +250,13 @@ export function resolveModelPricing(modelName = "") {
 
   if (matchedId) return { ...MODEL_PRICING_CATALOG[matchedId] };
 
-  // Preserve unknown real model names (e.g. Gemini Neon, Gemini Helium, Carbon, Hydrogen, Orchestrator)
+  // Named models without a catalog id keep an estimated rate. Other unknown names stay unpriced.
+  if (/orchestrator|neon|carbon/.test(norm)) {
+    return { ...MODEL_PRICING_CATALOG["gemini-3-1-pro"], name: rawName };
+  }
+  if (/helium|hydrogen/.test(norm)) {
+    return { ...MODEL_PRICING_CATALOG["gemini-3-8-flash"], name: rawName };
+  }
   return { id: "unknown", name: rawName || "Unknown model", provider: "Unknown", inputPerM: 0, outputPerM: 0, isUnknown: true };
 }
 
@@ -330,7 +392,7 @@ export function normalizeEntry(l, defaultTotalSkills = 54) {
   const isError = l.status === "error" || Boolean(l.error);
   const modelKey = l.model || "unknown";
   const pricing = resolveModelPricing(modelKey);
-  const compSaved = Number(l.compressionTokensSaved) || 0;
+  const compSaved = isError ? 0 : (Number(l.compressionTokensSaved) || 0);
   const rawSkillSaved = l.skillTokensSaved !== undefined
     ? Number(l.skillTokensSaved)
     : (l.tokensSaved !== undefined ? Math.max(0, Number(l.tokensSaved) - compSaved) : 0);
@@ -440,8 +502,6 @@ function calculateMetrics(logs, totalSkills = 54, customBrainDir = null) {
 
     if (row.isError) {
       errorCount++;
-      totalCompTokensSaved += row.compressionTokensSaved;
-      totalCompCostSaved += (row.compressionTokensSaved / 1_000_000) * row.modelRate;
       continue;
     }
 
@@ -866,9 +926,9 @@ export function createDashboardServer(options = {}) {
     }
 
     if (url.pathname === "/api/clear" && req.method === "POST") {
-      fs.writeFileSync(telemetryPath, JSON.stringify([], null, 2), "utf8");
-      res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ success: true }));
+      const cleared = clearTelemetry(telemetryPath);
+      res.writeHead(cleared ? 200 : 500, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(cleared ? { success: true } : { error: "Could not clear telemetry" }));
       return;
     }
 
@@ -922,7 +982,7 @@ export function createDashboardServer(options = {}) {
 
           const skillTokensSaved = computeSavings(skills, result);
           const costSaved = ((skillTokensSaved / 1_000_000) * pricing.inputPerM).toFixed(4);
-          const compSavedActual = compressionTokensSaved;
+          const compSavedActual = result.error ? 0 : compressionTokensSaved;
           const compressionCostSavedUsd = ((compSavedActual / 1_000_000) * pricing.inputPerM).toFixed(4);
           const combinedTokensSaved = skillTokensSaved + compSavedActual;
           const combinedCostSavedUsd = ((combinedTokensSaved / 1_000_000) * pricing.inputPerM).toFixed(4);
@@ -946,7 +1006,7 @@ export function createDashboardServer(options = {}) {
             rawTokens,
             compressedTokens,
             compressionTokensSaved: compSavedActual,
-            compressionRatio,
+            compressionRatio: result.error ? 0 : compressionRatio,
             compressionLatencyMs,
             compressionCostSavedUsd,
             combinedTokensSaved,
@@ -979,7 +1039,7 @@ export function createDashboardServer(options = {}) {
             rawTokens,
             compressedTokens,
             compressionTokensSaved: compSavedActual,
-            compressionRatio,
+            compressionRatio: result.error ? 0 : compressionRatio,
             compressionLatencyMs,
             compressionCostSavedUsd,
             combinedTokensSaved,

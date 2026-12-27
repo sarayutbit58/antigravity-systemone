@@ -19,7 +19,9 @@ export function isDirectRun(metaUrl, argv1 = process.argv[1]) {
 }
 
 export function getTypesafeUrl() {
-  return process.env.TYPESAFE_API_URL || "https://api.typesafe.ai/v1/systemone";
+  const override = process.env.TYPESAFE_API_URL || "";
+  if (/^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?\//.test(override)) return override;
+  return "https://api.typesafe.ai/v1/systemone";
 }
 
 export const AGY_SUBCOMMANDS = new Set([
@@ -42,6 +44,10 @@ export function loadEnv() {
     if (fs.existsSync(p)) {
       try { process.loadEnvFile(p); } catch { /* ignore */ }
     }
+  }
+  const loadedUrl = process.env.TYPESAFE_API_URL || "";
+  if (loadedUrl && !/^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?\//.test(loadedUrl)) {
+    delete process.env.TYPESAFE_API_URL;
   }
 }
 loadEnv();
@@ -990,6 +996,16 @@ export function injectEffortArg(agyArgs, effort) {
  */
 
 /** @returns {SkillInfo[]} */
+export function findRepoRoot(workspaceRoot) {
+  let dir = path.resolve(workspaceRoot);
+  while (true) {
+    if (fs.existsSync(path.join(dir, ".git")) || fs.existsSync(path.join(dir, ".jj"))) return dir;
+    const parent = path.dirname(dir);
+    if (parent === dir) return null;
+    dir = parent;
+  }
+}
+
 function workspaceSkillRoots(workspaceRoot) {
   const start = path.resolve(workspaceRoot);
   const roots = [path.join(start, ".agents", "skills")];
@@ -1290,7 +1306,8 @@ export async function inferEffortLevel(prompt, options = {}) {
 
 // ─── skills.json lifecycle ──────────────────────────────────────────────────
 export function createSkillsConfig(workspaceRoot, matchedSkills) {
-  const agentsDir = path.join(workspaceRoot, ".agents");
+  const manifestRoot = findRepoRoot(workspaceRoot) || path.resolve(workspaceRoot);
+  const agentsDir = path.join(manifestRoot, ".agents");
   const skillsJsonPath = path.join(agentsDir, "skills.json");
   const originalContent = fs.existsSync(skillsJsonPath) ? fs.readFileSync(skillsJsonPath, "utf8") : null;
   fs.mkdirSync(agentsDir, { recursive: true });
@@ -1298,17 +1315,14 @@ export function createSkillsConfig(workspaceRoot, matchedSkills) {
   const skills = scanSkills(workspaceRoot);
   const includeOnly = resolveSkillDirNames(matchedSkills, skills);
   const excludeNames = skills.map(skillDirName).filter(Boolean);
+  const skillPaths = [
+    "~/.gemini/config/skills",
+    "~/.agents/skills",
+    ...workspaceSkillRoots(workspaceRoot),
+  ];
   const configContent = includeOnly.length > 0
-    ? { entries: [
-        { path: "~/.gemini/config/skills", include_only: includeOnly },
-        { path: "~/.agents/skills",        include_only: includeOnly },
-        { path: ".agents/skills",          include_only: includeOnly },
-      ]}
-    : { entries: [
-        { path: "~/.gemini/config/skills", exclude: excludeNames },
-        { path: "~/.agents/skills",        exclude: excludeNames },
-        { path: ".agents/skills",          exclude: excludeNames },
-      ]};
+    ? { entries: skillPaths.map((skillPath) => ({ path: skillPath, include_only: includeOnly })) }
+    : { entries: skillPaths.map((skillPath) => ({ path: skillPath, exclude: excludeNames })) };
 
   fs.writeFileSync(skillsJsonPath, JSON.stringify(configContent, null, 2), "utf8");
   return { skillsJsonPath, originalContent };
@@ -1840,8 +1854,10 @@ export function ensureHookRegistered() {
     try {
       hooks = JSON.parse(fs.readFileSync(hooksPath, "utf8"));
     } catch {
-      const backupPath = `${hooksPath}.corrupt-${Date.now()}.json`;
-      try { fs.copyFileSync(hooksPath, backupPath); } catch { /* ignore */ }
+      const backupPath = `${hooksPath}.corrupt.json`;
+      if (!fs.existsSync(backupPath)) {
+        try { fs.copyFileSync(hooksPath, backupPath); } catch { /* ignore */ }
+      }
       console.error(`agy-smart: refusing to overwrite corrupt hooks file (backed up to ${backupPath})`);
       return false;
     }
@@ -2074,33 +2090,17 @@ async function run() {
   const isVerbose = flagVerbose || cfg.verbose;
   const rawPrompt = extractRawUserPrompt(agyArgs);
   const prompt = extractUserPrompt(agyArgs);
-  const firstPositional = agyArgs.find((a) => a && !a.startsWith("-"));
-  if (firstPositional && AGY_SUBCOMMANDS.has(firstPositional)) {
-    if (dryRun) {
-      console.log(`[dry-run] Effective args: ${agyArgs.join(" ")}`);
-      console.log("[dry-run] Exiting without launching agy.");
-      return;
-    }
-    const child = spawn(process.platform === "win32" ? "agy.exe" : "agy", agyArgs, {
-      stdio: "inherit",
-      shell: false,
-    });
-    child.on("error", (err) => {
-      console.error(`Failed to spawn Antigravity CLI (agy): ${err.message}`);
-      process.exit(1);
-    });
-    child.on("exit", (code) => process.exit(code ?? 0));
-    return;
-  }
+  const leading = agyArgs[0];
+  const passThrough = Boolean(leading && !leading.startsWith("-") && AGY_SUBCOMMANDS.has(leading));
 
-  if (!dryRun) ensureHookRegistered();
+  if (!passThrough && !dryRun) ensureHookRegistered();
   const explicitModel = extractModel(agyArgs, rawPrompt, "");
   const useAutoModel = Boolean(flagAutoModel || cfg.autoModel);
   let effectiveAgyArgs = [...agyArgs];
 
   let cleanupHook = null;
 
-  if (prompt) {
+  if (!passThrough && prompt) {
     const skills = scanSkills();
 
     // ponytail: context compression via prunePromptTokens
@@ -2234,6 +2234,8 @@ async function run() {
     console.log("\x1b[90m🛑 [dry-run] Exiting without launching agy.\x1b[0m");
     return;
   }
+
+  if (passThrough) effectiveAgyArgs = [...agyArgs];
 
   // ── Cleanup hooks ──
   if (cleanupHook) {

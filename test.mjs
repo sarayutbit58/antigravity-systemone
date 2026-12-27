@@ -171,17 +171,18 @@ console.log("🧪 Running agy-smart verification tests (live-only mode)...\n");
   const teleFile = path.join(tmpDir, "telemetry.json");
   try {
     fs.writeFileSync(teleFile, JSON.stringify([
-      { id: "ide-1", stepIndex: 5, prompt: "conversation A prompt" }
+      { id: "ide-1", stepIndex: 5, prompt: "conversation A prompt", conversationId: "conv-a" }
     ]), "utf8");
 
     // Case 1: Same stepIndex but different prompt (Conversation B) -> MUST NOT be marked already logged
-    assert.equal(alreadyLogged("conversation B prompt", 5, teleFile), false, "Different prompt at same stepIndex must not collide");
+    assert.equal(alreadyLogged("conversation B prompt", 5, teleFile, "conv-a"), false, "Different prompt at same stepIndex must not collide");
 
     // Case 2: Same stepIndex and same prompt (within same turn re-invocation) -> MUST be marked already logged
-    assert.equal(alreadyLogged("conversation A prompt", 5, teleFile), true, "Same prompt at same stepIndex must dedup");
+    assert.equal(alreadyLogged("conversation A prompt", 5, teleFile, "conv-a"), true, "Same prompt at same stepIndex must dedup");
 
     // Case 3: Different stepIndex, same prompt -> MUST NOT be marked already logged (new turn)
-    assert.equal(alreadyLogged("conversation A prompt", 6, teleFile), false, "New turn with same prompt must run");
+    assert.equal(alreadyLogged("conversation A prompt", 6, teleFile, "conv-a"), false, "New turn with same prompt must run");
+    assert.equal(alreadyLogged("conversation A prompt", 5, teleFile, "conv-b"), false, "Same prompt in another conversation must run");
 
     console.log("  ✓ alreadyLogged (cross-conversation collision guard & turn deduplication)");
   } finally {

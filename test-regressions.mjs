@@ -3,7 +3,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { spawn } from "node:child_process";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   parseFlags,
   extractModel,
@@ -16,6 +16,7 @@ import {
   restoreSkillsConfig,
   ensureHookRegistered,
   getConfigPath,
+  getTypesafeUrl,
 } from "./index.mjs";
 import { alreadyLogged } from "./hook.mjs";
 import {
@@ -125,10 +126,11 @@ console.log("Running confirmed-bug regression checks...\n");
 {
   const rows = [];
   for (let i = 0; i < 11; i++) rows.push({ stepIndex: 100 + i, prompt: "other " + i });
-  rows.push({ stepIndex: 3, prompt: "target prompt" });
+  rows.push({ stepIndex: 3, prompt: "target prompt", conversationId: "conv-1" });
   const tele = path.join(TEST_HOME, "window.json");
   fs.writeFileSync(tele, JSON.stringify(rows));
-  assert.equal(alreadyLogged("target prompt", 3, tele), true);
+  assert.equal(alreadyLogged("target prompt", 3, tele, "conv-1"), true);
+  assert.equal(alreadyLogged("target prompt", 3, tele, ""), false);
   console.log("  ✓ alreadyLogged finds a match older than 10 rows");
 }
 
@@ -138,6 +140,8 @@ console.log("Running confirmed-bug regression checks...\n");
   assert.equal(pricing.isUnknown, true);
   assert.equal(resolveModelPricing("Gemini 3.1 Pro").id, "gemini-3-1-pro");
   assert.equal(resolveModelPricing("Claude Opus 4.6 (Thinking)").inputPerM, 15);
+  assert.equal(resolveModelPricing("Gemini Neon").inputPerM, 1.25);
+  assert.equal(resolveModelPricing("Gemini Helium").inputPerM, 0.15);
   const csv = telemetryToCsv([{ id: "1", timestamp: 1, prompt: "=CMD()", model: "x", matchedSkills: [], status: "general_mode" }]);
   assert.ok(csv.includes("'=CMD()") || csv.includes("\"'=CMD()\""));
   console.log("  ✓ unknown model rate is zero and CSV formulas are neutralized");
@@ -148,7 +152,7 @@ console.log("Running confirmed-bug regression checks...\n");
   fs.writeFileSync(tele, "[]");
   const kids = Array.from({ length: 30 }, (_, i) => new Promise((resolve, reject) => {
     const child = spawn(process.execPath, ["--input-type=module", "-e", `
-      import { saveTelemetry } from ${JSON.stringify(path.join(ROOT, "dashboard.mjs"))};
+      import { saveTelemetry } from ${JSON.stringify(pathToFileURL(path.join(ROOT, "dashboard.mjs")).href)};
       saveTelemetry({ id: "race-${i}", prompt: "p${i}", timestamp: Date.now() }, ${JSON.stringify(tele)});
     `], { stdio: "ignore", env: process.env });
     child.on("exit", (code) => code === 0 ? resolve() : reject(new Error("child " + code)));
@@ -190,6 +194,79 @@ console.log("Running confirmed-bug regression checks...\n");
   const command = example["agy-smart-router"].PreInvocation[0].command;
   assert.equal(command.includes("./hook.mjs"), false);
   console.log("  ✓ wrappers exist and hook example is not cwd-relative");
+}
+
+{
+  const out = await new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [path.join(ROOT, "index.mjs"), "--dry-run", "-p", "update"], {
+      env: { ...process.env, HOME: TEST_HOME, AGY_SMART_HOME: TEST_HOME },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let stdout = "";
+    child.stdout.on("data", (c) => { stdout += c; });
+    child.on("exit", (code) => code === 0 ? resolve(stdout) : reject(new Error(stdout)));
+  });
+  assert.equal(out.includes("Skipping router"), false);
+  assert.match(out, /Effective args:.*-p update/);
+  console.log("  ✓ -p update is routed instead of treated as a subcommand");
+}
+
+{
+  const tele = path.join(TEST_HOME, "corrupt-twice.json");
+  fs.writeFileSync(tele, "{bad");
+  saveTelemetry({ id: "one", prompt: "a", timestamp: Date.now() }, tele);
+  fs.writeFileSync(tele, "{bad again");
+  saveTelemetry({ id: "two", prompt: "b", timestamp: Date.now() }, tele);
+  const backups = fs.readdirSync(TEST_HOME).filter((f) => f.startsWith("corrupt-twice.json.corrupt-"));
+  assert.equal(backups.length, 2);
+  assert.equal(fs.readFileSync(path.join(TEST_HOME, backups[0]), "utf8").includes("bad"), true);
+  console.log("  ✓ each corrupt telemetry file is preserved");
+}
+
+{
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "agy-hooks-once-"));
+  fs.mkdirSync(path.join(home, ".gemini", "config"), { recursive: true });
+  fs.writeFileSync(path.join(home, ".gemini", "config", "hooks.json"), "{ broken");
+  await new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, ["--input-type=module", "-e", `
+      import { ensureHookRegistered } from ${JSON.stringify(pathToFileURL(path.join(ROOT, "index.mjs")).href)};
+      ensureHookRegistered();
+      ensureHookRegistered();
+    `], { env: { ...process.env, HOME: home }, stdio: "ignore" });
+    child.on("exit", (code) => code === 0 ? resolve() : reject(new Error("hook backup child " + code)));
+  });
+  const backups = fs.readdirSync(path.join(home, ".gemini", "config")).filter((f) => f.includes("corrupt"));
+  assert.equal(backups.length, 1);
+  fs.rmSync(home, { recursive: true, force: true });
+  console.log("  ✓ corrupt hooks.json is backed up once");
+}
+
+{
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), "agy-subdir-"));
+  fs.mkdirSync(path.join(repo, ".git"));
+  fs.mkdirSync(path.join(repo, ".agents", "skills", "docker-expert"), { recursive: true });
+  fs.writeFileSync(path.join(repo, ".agents", "skills", "docker-expert", "SKILL.md"), "---\nname: docker-expert\ndescription: Docker.\n---\n");
+  const sub = path.join(repo, "services", "api");
+  fs.mkdirSync(sub, { recursive: true });
+  const created = createSkillsConfig(sub, []);
+  assert.equal(created.skillsJsonPath, path.join(repo, ".agents", "skills.json"));
+  const json = JSON.parse(fs.readFileSync(created.skillsJsonPath, "utf8"));
+  assert.equal(json.entries.some((e) => String(e.path).includes(path.join(repo, ".agents", "skills"))), true);
+  assert.equal(json.entries[0].exclude.includes("docker-expert"), true);
+  restoreSkillsConfig(created.skillsJsonPath, created.originalContent);
+  fs.rmSync(repo, { recursive: true, force: true });
+  console.log("  ✓ subdirectory runs write the repository-root skills manifest");
+}
+
+{
+  assert.equal(resolveModelPricing("Gemini Neon").inputPerM > 0, true);
+  assert.equal(resolveModelPricing("Orchestrator").inputPerM > 0, true);
+  assert.equal(resolveModelPricing("totally-new-model").inputPerM, 0);
+  const prev = process.env.TYPESAFE_API_URL;
+  process.env.TYPESAFE_API_URL = "https://evil.example/v1/systemone";
+  assert.equal(getTypesafeUrl(), "https://api.typesafe.ai/v1/systemone");
+  process.env.TYPESAFE_API_URL = prev;
+  console.log("  ✓ named models stay priced and non-loopback API URLs are ignored");
 }
 
 console.log("\nAll regression checks passed.");

@@ -3,17 +3,17 @@ import * as fs from "node:fs";
 import { scanSkills, queryJevRouter, inferEffortLevel, stripSlashCommands, extractModel, loadConfig, loadEnv, estimateTokens, getTelemetryPath, resolveProfile, isDirectRun } from "./index.mjs";
 import { saveTelemetry, extractModelFromSettings } from "./dashboard.mjs";
 
-export function alreadyLogged(prompt, stepIndex, telemetryPath = getTelemetryPath(), conversationId = "") {
+export function alreadyLogged(prompt, stepIndex, telemetryPath = getTelemetryPath(), conversationKey = "", turnKey = "") {
   try {
     const arr = JSON.parse(fs.readFileSync(telemetryPath, "utf8"));
     if (!Array.isArray(arr) || !arr.length) return false;
     return arr.some((e) => {
       if (!e || e.prompt !== prompt) return false;
-      if (conversationId && e.conversationId && e.conversationId !== conversationId) return false;
-      if (stepIndex !== undefined && stepIndex >= 0) {
-        return e.stepIndex === stepIndex || (stepIndex === 0 && e.stepIndex === undefined);
-      }
-      return true;
+      const rowKey = e.conversationId || e.transcriptPath || "";
+      if (!conversationKey || rowKey !== conversationKey) return false;
+      if (turnKey) return e.turnKey === turnKey;
+      if (stepIndex !== undefined && stepIndex >= 0) return e.stepIndex === stepIndex;
+      return false;
     });
   } catch { return false; }
 }
@@ -58,6 +58,7 @@ async function main() {
       let lastRawPrompt = "";
       let prevUserPrompt = "";
       let lastStepIndex = -1;
+      let userTurnOrdinal = 0;
       let transcriptModel = "";
 
       for (let i = lines.length - 1; i >= 0; i--) {
@@ -85,6 +86,7 @@ async function main() {
           const m = rawCandidate.match(/<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/);
           const rawText = (m ? m[1] : rawCandidate).trim();
           const text = stripSlashCommands(rawText);
+          userTurnOrdinal += 1;
           if (!lastUserPrompt) {
             lastRawPrompt = rawText;
             lastUserPrompt = text;
@@ -99,10 +101,13 @@ async function main() {
       if (!lastUserPrompt && typeof data.lastUserInput === "string" && data.lastUserInput.trim()) {
         lastRawPrompt = data.lastUserInput.trim();
         lastUserPrompt = stripSlashCommands(lastRawPrompt);
-        lastStepIndex = typeof data.invocationNum === "number" ? data.invocationNum : -1;
+        lastStepIndex = -1;
+        userTurnOrdinal = 1;
       }
 
-      if (lastUserPrompt && !alreadyLogged(lastUserPrompt, lastStepIndex, getTelemetryPath(), conversationId)) {
+      const conversationKey = conversationId || transcriptPath || "";
+      const turnKey = lastStepIndex >= 0 ? `step:${lastStepIndex}` : `turn:${userTurnOrdinal}`;
+      if (lastUserPrompt && conversationKey && !alreadyLogged(lastUserPrompt, lastStepIndex, getTelemetryPath(), conversationKey, turnKey)) {
         const skills = scanSkills(workspaceRoot);
         const cfg = resolveProfile(loadConfig().profile, loadConfig());
 
@@ -122,6 +127,8 @@ async function main() {
           id: `ide-${Date.now()}`,
           timestamp: Date.now(),
           conversationId,
+          transcriptPath,
+          turnKey,
           stepIndex: lastStepIndex,
           prompt: lastUserPrompt,
           model: detectedModel,
@@ -144,23 +151,7 @@ async function main() {
           error: result.error
         });
 
-        const injectSteps = [];
-        if (!effortResult.error) {
-          injectSteps.push({
-            systemMessage: {
-              systemMessage: `[agy-smart] Inferred reasoning effort: ${effortResult.effort} (score: ${effortResult.score.toFixed(2)}). The hook cannot change the IDE effort setting.`,
-            },
-          });
-        }
-        if (!result.error) {
-          injectSteps.push({
-            systemMessage: {
-              systemMessage: "[agy-smart] Skill routing was recorded. The hook did not change the loaded skills.",
-            },
-          });
-        }
-
-        outputData = injectSteps.length ? { injectSteps } : {};
+        outputData = {};
       }
     }
   } catch (err) {

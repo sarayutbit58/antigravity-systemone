@@ -93,6 +93,9 @@ npm install
 npm link
 ```
 
+### Skill filter file
+On a successful CLI route, `agy-smart` writes `.agents/skills.json` at the repository root when the workspace is inside a git or jj repository, otherwise in the current directory. `include_only` and `exclude` list skill folder names. Antigravity does not support wildcard exclude patterns such as `.*` ([customization discovery](https://antigravity.google/docs/customization-discovery/)). The IDE hook does not write this file.
+
 ### Hook command path
 `agy-smart` writes an absolute hook command into `~/.gemini/config/hooks.json`. If you register the hook by hand from `hooks.example.json`, replace `/absolute/path/to/antigravity-systemone/hook.mjs` with the real path of `hook.mjs` on your machine. A relative `./hook.mjs` command fails when Antigravity starts the hook from another working directory.
 
@@ -181,7 +184,7 @@ Settings can be customized via `~/.gemini/antigravity-cli/agy-smart.config.json`
 | `verbose` | `AGY_SMART_VERBOSE` | `false` | Enable detailed probability bar visualization |
 | `skillWeights` | — | `{}` | Per-skill sensitivity multipliers (`0.1` to `2.0`, e.g. `{"docker-expert": 1.3}`) |
 | `compressThreshold` | `AGY_SMART_COMPRESS_THRESHOLD` | `200` | Minimum prompt length (chars) before auto-pruning triggers |
-| `autoCompress` | `AGY_SMART_AUTO_COMPRESS` | `true` | Enable automatic prompt compression in CLI and IDE hook |
+| `autoCompress` | `AGY_SMART_AUTO_COMPRESS` | `true` | Enable automatic prompt compression in the CLI. The IDE hook does not rewrite prompts. |
 | `autoModel` | `AGY_SMART_AUTO_MODEL` | `false` | Opt-in model routing by Jev effort tier with live expiry fallback |
 | `modelRouting` | — | `{ low, medium, high }` | Preferred model IDs per tier (auto-replaced if expired in `agy models`) |
 | `profile` | `AGY_SMART_PROFILE` | `"default"` | Google SDLC mode preset: `default`, `vibe`, or `prod` |
