@@ -10,7 +10,9 @@ import { fileURLToPath } from "node:url";
 export function isDirectRun(metaUrl, argv1 = process.argv[1]) {
   if (!argv1) return false;
   try {
-    return fs.realpathSync(argv1) === fs.realpathSync(fileURLToPath(metaUrl));
+    const invoked = fs.realpathSync(argv1);
+    const self = fs.realpathSync(fileURLToPath(metaUrl));
+    return process.platform === "win32" ? invoked.toLowerCase() === self.toLowerCase() : invoked === self;
   } catch {
     return false;
   }
@@ -490,10 +492,10 @@ export function resolveRoutedModelLive(effort, cfg = DEFAULTS, modelCache = null
 export function injectModelArg(agyArgs, routedModel, rawPrompt = "") {
   if (!routedModel) return [...agyArgs];
   if (/^\s*\/(?:model|mode|m)\s+[^\s]+/i.test(rawPrompt || "")) return [...agyArgs];
-  for (const a of agyArgs) {
+  for (const a of argsBeforeDash(agyArgs)) {
     if (a === "--model" || a === "-m" || a.startsWith("--model=") || a.startsWith("-m=")) return [...agyArgs];
   }
-  return [...agyArgs, "--model", routedModel];
+  return insertBeforeDash(agyArgs, ["--model", routedModel]);
 }
 
 /**
@@ -697,7 +699,7 @@ export function parseFlags(argv) {
     }
     if (arg === "--verbose") { verbose = true; continue; }
     if (arg === "--dry-run")  { dryRun  = true; continue; }
-    if (arg === "--dashboard") { dashboard = true; continue; }
+    if (arg === "--dashboard" || (arg === "dashboard" && agyArgs.length === 0)) { dashboard = true; continue; }
     if (arg === "--compress") { compress = true; continue; }
     if (arg === "--auto-model") { autoModel = true; continue; }
     if (arg === "--no-cache") { noCache = true; continue; }
@@ -941,6 +943,7 @@ export function extractModel(args = [], rawPrompt = "", fallback = "gemini-3-8-f
   // 2. Check agy args for --model <name> or -m <name> or --model=<name>
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
+    if (a === "--") break;
     if (a.startsWith("--model=")) return a.slice(8).trim().toLowerCase();
     if (a.startsWith("-m=")) return a.slice(3).trim().toLowerCase();
     if (a === "--model" || a === "-m") {
@@ -961,13 +964,24 @@ export function extractModel(args = [], rawPrompt = "", fallback = "gemini-3-8-f
  * @param {"low" | "medium" | "high"} effort
  * @returns {string[]}
  */
+function argsBeforeDash(agyArgs) {
+  const dash = agyArgs.indexOf("--");
+  return dash === -1 ? agyArgs : agyArgs.slice(0, dash);
+}
+
+function insertBeforeDash(agyArgs, extra) {
+  const dash = agyArgs.indexOf("--");
+  if (dash === -1) return [...agyArgs, ...extra];
+  return [...agyArgs.slice(0, dash), ...extra, ...agyArgs.slice(dash)];
+}
+
 export function hasExplicitEffort(agyArgs) {
-  return agyArgs.some((a) => a === "--effort" || a.startsWith("--effort="));
+  return argsBeforeDash(agyArgs).some((a) => a === "--effort" || a.startsWith("--effort="));
 }
 
 export function injectEffortArg(agyArgs, effort) {
   if (hasExplicitEffort(agyArgs)) return [...agyArgs];
-  return [...agyArgs, "--effort", effort];
+  return insertBeforeDash(agyArgs, ["--effort", effort]);
 }
 
 // ─── Skill scanner ──────────────────────────────────────────────────────────
@@ -977,14 +991,24 @@ export function injectEffortArg(agyArgs, effort) {
 
 /** @returns {SkillInfo[]} */
 function workspaceSkillRoots(workspaceRoot) {
-  const roots = [];
-  let dir = path.resolve(workspaceRoot);
+  const start = path.resolve(workspaceRoot);
+  const roots = [path.join(start, ".agents", "skills")];
+  let dir = start;
+  let repoRoot = null;
   while (true) {
-    roots.push(path.join(dir, ".agents", "skills"));
-    if (fs.existsSync(path.join(dir, ".git")) || fs.existsSync(path.join(dir, ".jj"))) break;
+    if (fs.existsSync(path.join(dir, ".git")) || fs.existsSync(path.join(dir, ".jj"))) {
+      repoRoot = dir;
+      break;
+    }
     const parent = path.dirname(dir);
     if (parent === dir) break;
     dir = parent;
+  }
+  if (!repoRoot) return roots;
+  dir = start;
+  while (dir !== repoRoot) {
+    dir = path.dirname(dir);
+    roots.push(path.join(dir, ".agents", "skills"));
   }
   return roots;
 }

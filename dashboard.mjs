@@ -66,6 +66,17 @@ function readTelemetryRaw(customPath = null) {
   }
 }
 
+function staleLock(lockPath) {
+  try {
+    const pid = Number(fs.readFileSync(lockPath, "utf8"));
+    if (!Number.isInteger(pid) || pid <= 0) return true;
+    process.kill(pid, 0);
+    return false;
+  } catch {
+    return true;
+  }
+}
+
 function withTelemetryLock(targetPath, fn) {
   const lockPath = `${targetPath}.lock`;
   fs.mkdirSync(path.dirname(targetPath), { recursive: true });
@@ -75,7 +86,11 @@ function withTelemetryLock(targetPath, fn) {
       fs.writeFileSync(lockPath, String(process.pid), { flag: "wx" });
       break;
     } catch (err) {
-      if (err.code !== "EEXIST" || Date.now() - started > 5000) throw err;
+      if (err.code !== "EEXIST") throw err;
+      if (staleLock(lockPath) || Date.now() - started > 5000) {
+        try { fs.unlinkSync(lockPath); } catch { /* ignore */ }
+        continue;
+      }
       const waitUntil = Date.now() + 15;
       while (Date.now() < waitUntil) { /* brief sync backoff */ }
     }
@@ -315,7 +330,7 @@ export function normalizeEntry(l, defaultTotalSkills = 54) {
   const isError = l.status === "error" || Boolean(l.error);
   const modelKey = l.model || "unknown";
   const pricing = resolveModelPricing(modelKey);
-  const compSaved = isError ? 0 : (Number(l.compressionTokensSaved) || 0);
+  const compSaved = Number(l.compressionTokensSaved) || 0;
   const rawSkillSaved = l.skillTokensSaved !== undefined
     ? Number(l.skillTokensSaved)
     : (l.tokensSaved !== undefined ? Math.max(0, Number(l.tokensSaved) - compSaved) : 0);
@@ -425,6 +440,8 @@ function calculateMetrics(logs, totalSkills = 54, customBrainDir = null) {
 
     if (row.isError) {
       errorCount++;
+      totalCompTokensSaved += row.compressionTokensSaved;
+      totalCompCostSaved += (row.compressionTokensSaved / 1_000_000) * row.modelRate;
       continue;
     }
 

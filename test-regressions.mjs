@@ -46,6 +46,7 @@ console.log("Running confirmed-bug regression checks...\n");
   const parsed = parseFlags(["--dry-run", "-p", "dashboard"]);
   assert.equal(parsed.dashboard, false);
   assert.deepEqual(parsed.agyArgs, ["-p", "dashboard"]);
+  assert.equal(parseFlags(["dashboard"]).dashboard, true);
   const dashed = parseFlags(["--", "--dry-run", "-p", "hello"]);
   assert.equal(dashed.dryRun, false);
   assert.deepEqual(dashed.agyArgs, ["--", "--dry-run", "-p", "hello"]);
@@ -61,6 +62,10 @@ console.log("Running confirmed-bug regression checks...\n");
   assert.deepEqual(
     injectEffortArg(["-p", "hello", "--effort", "high"], "medium"),
     ["-p", "hello", "--effort", "high"]
+  );
+  assert.deepEqual(
+    injectEffortArg(["--", "-p", "hello"], "medium"),
+    ["--effort", "medium", "--", "-p", "hello"]
   );
   console.log("  ✓ explicit -m= and --effort are preserved");
 }
@@ -94,6 +99,13 @@ console.log("Running confirmed-bug regression checks...\n");
   const fromSrc = scanSkills(path.join(proj, "src")).map((s) => s.name);
   assert.ok(fromSrc.includes("demo-skill"), "scanSkills should walk to the repository root");
   fs.rmSync(proj, { recursive: true, force: true });
+  const loose = fs.mkdtempSync(path.join(os.tmpdir(), "agy-skill-loose-"));
+  fs.mkdirSync(path.join(loose, ".agents", "skills", "ancestor-skill"), { recursive: true });
+  fs.writeFileSync(path.join(loose, ".agents", "skills", "ancestor-skill", "SKILL.md"), "---\nname: ancestor-skill\ndescription: Unrelated ancestor skill\n---\nBody\n");
+  fs.mkdirSync(path.join(loose, "child"));
+  const fromChild = scanSkills(path.join(loose, "child")).map((s) => s.name);
+  assert.equal(fromChild.includes("ancestor-skill"), false);
+  fs.rmSync(loose, { recursive: true, force: true });
   console.log("  ✓ scanSkills walks parent folders to the repository root");
 }
 
@@ -124,6 +136,8 @@ console.log("Running confirmed-bug regression checks...\n");
   const pricing = resolveModelPricing("totally-new-model");
   assert.equal(pricing.inputPerM, 0);
   assert.equal(pricing.isUnknown, true);
+  assert.equal(resolveModelPricing("Gemini 3.1 Pro").id, "gemini-3-1-pro");
+  assert.equal(resolveModelPricing("Claude Opus 4.6 (Thinking)").inputPerM, 15);
   const csv = telemetryToCsv([{ id: "1", timestamp: 1, prompt: "=CMD()", model: "x", matchedSkills: [], status: "general_mode" }]);
   assert.ok(csv.includes("'=CMD()") || csv.includes("\"'=CMD()\""));
   console.log("  ✓ unknown model rate is zero and CSV formulas are neutralized");
@@ -132,7 +146,7 @@ console.log("Running confirmed-bug regression checks...\n");
 {
   const tele = path.join(TEST_HOME, "race.json");
   fs.writeFileSync(tele, "[]");
-  const kids = Array.from({ length: 20 }, (_, i) => new Promise((resolve, reject) => {
+  const kids = Array.from({ length: 30 }, (_, i) => new Promise((resolve, reject) => {
     const child = spawn(process.execPath, ["--input-type=module", "-e", `
       import { saveTelemetry } from ${JSON.stringify(path.join(ROOT, "dashboard.mjs"))};
       saveTelemetry({ id: "race-${i}", prompt: "p${i}", timestamp: Date.now() }, ${JSON.stringify(tele)});
@@ -141,8 +155,12 @@ console.log("Running confirmed-bug regression checks...\n");
   }));
   await Promise.all(kids);
   const logs = JSON.parse(fs.readFileSync(tele, "utf8"));
-  assert.equal(logs.length, 20);
-  console.log("  ✓ concurrent saveTelemetry keeps every row");
+  assert.equal(logs.length, 30);
+  fs.writeFileSync(tele + ".lock", "999999");
+  saveTelemetry({ id: "after-stale", prompt: "stale", timestamp: Date.now() }, tele);
+  const afterStale = JSON.parse(fs.readFileSync(tele, "utf8"));
+  assert.equal(afterStale.some((row) => row.id === "after-stale"), true);
+  console.log("  ✓ concurrent saveTelemetry keeps every row and recovers a stale lock");
 }
 
 {

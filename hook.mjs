@@ -1,9 +1,7 @@
 #!/usr/bin/env node
 import * as fs from "node:fs";
-import * as path from "node:path";
-import { fileURLToPath } from "node:url";
-import { scanSkills, queryJevRouter, inferEffortLevel, stripSlashCommands, extractModel, loadConfig, loadEnv, estimateTokens, computeSavings, getTelemetryPath, resolveProfile, createSkillsConfig, isDirectRun } from "./index.mjs";
-import { saveTelemetry, extractModelFromSettings, detectActiveModelRealtime } from "./dashboard.mjs";
+import { scanSkills, queryJevRouter, inferEffortLevel, stripSlashCommands, extractModel, loadConfig, loadEnv, estimateTokens, getTelemetryPath, resolveProfile, isDirectRun } from "./index.mjs";
+import { saveTelemetry, extractModelFromSettings } from "./dashboard.mjs";
 
 export function alreadyLogged(prompt, stepIndex, telemetryPath = getTelemetryPath(), conversationId = "") {
   try {
@@ -114,7 +112,7 @@ async function main() {
         ]);
 
         const rawTokens = estimateTokens(lastUserPrompt);
-        const skillTokensSaved = computeSavings(skills, result);
+        const skillTokensSaved = 0;
         const hasPromptSlash = /^\s*\/(?:model|mode|m)\s+([^\s]+)/i.test(lastRawPrompt);
         const promptModel = hasPromptSlash ? extractModel([], lastRawPrompt, "") : "";
         const explicitModel = (data.modelName && typeof data.modelName === "string" && data.modelName.toLowerCase() !== "auto") ? data.modelName : "";
@@ -139,16 +137,12 @@ async function main() {
           compressionTokensSaved: 0,
           compressionRatio: 0,
           compressionLatencyMs: 0,
-          tokensSaved: skillTokensSaved,
+          tokensSaved: 0,
           status: result.error ? "error" : (result.matchedSkills.length > 0 ? "specialized" : "general_mode"),
           probabilities: result.probabilities,
           rawProbabilities: result.rawProbabilities || {},
           error: result.error
         });
-
-        if (!result.error) {
-          try { createSkillsConfig(workspaceRoot, result.matchedSkills); } catch { /* keep hook alive */ }
-        }
 
         const injectSteps = [];
         if (!effortResult.error) {
@@ -159,10 +153,11 @@ async function main() {
           });
         }
         if (!result.error) {
-          const label = result.matchedSkills.length
-            ? `Wrote .agents/skills.json include_only for: ${result.matchedSkills.join(", ")}`
-            : "Wrote .agents/skills.json to exclude scanned skills for this turn";
-          injectSteps.push({ systemMessage: { systemMessage: `[agy-smart] ${label}` } });
+          injectSteps.push({
+            systemMessage: {
+              systemMessage: "[agy-smart] Skill routing was recorded. The hook did not change the loaded skills.",
+            },
+          });
         }
 
         outputData = injectSteps.length ? { injectSteps } : {};

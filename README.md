@@ -93,6 +93,9 @@ npm install
 npm link
 ```
 
+### Hook command path
+`agy-smart` writes an absolute hook command into `~/.gemini/config/hooks.json`. If you register the hook by hand from `hooks.example.json`, replace `/absolute/path/to/antigravity-systemone/hook.mjs` with the real path of `hook.mjs` on your machine. A relative `./hook.mjs` command fails when Antigravity starts the hook from another working directory.
+
 ### 2. Configure Your API Key
 Copy `.env.example` to `.env` and add your TypeSafe API key:
 ```bash
