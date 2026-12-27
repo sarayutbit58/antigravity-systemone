@@ -352,20 +352,34 @@ console.log("Running confirmed-bug regression checks...\n");
 }
 
 {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-stuck-lock-"));
-  const tele = path.join(dir, "telemetry.json");
+  const tele = path.join(TEST_HOME, "stuck.json");
   const lock = `${tele}.lock`;
   fs.writeFileSync(tele, "[]");
   fs.writeFileSync(lock, "999999-1-dead");
-  const marked = spawnSync("sudo", ["-n", "chattr", "+i", lock], { encoding: "utf8" });
-  assert.equal(marked.status, 0, marked.stderr || "could not make the stale lock immutable");
+  const preload = path.join(TEST_HOME, "stuck-unlink-preload.mjs");
+  fs.writeFileSync(preload, `
+    import fs from "node:fs";
+    import { syncBuiltinESMExports } from "node:module";
+    const originalUnlink = fs.unlinkSync.bind(fs);
+    fs.unlinkSync = function unlinkSyncStuck(target) {
+      if (String(target) === ${JSON.stringify(lock)}) {
+        const err = new Error("operation not permitted");
+        err.code = "EPERM";
+        throw err;
+      }
+      return originalUnlink(target);
+    };
+    syncBuiltinESMExports();
+  `);
   const started = Date.now();
-  const saved = saveTelemetry({ id: "stuck", prompt: "p", timestamp: Date.now() }, tele);
+  const child = spawnSync(process.execPath, ["--import", pathToFileURL(preload).href, "--input-type=module", "-e", `
+    import { saveTelemetry } from ${JSON.stringify(pathToFileURL(path.join(ROOT, "dashboard.mjs")).href)};
+    const ok = saveTelemetry({ id: "stuck", prompt: "p", timestamp: Date.now() }, ${JSON.stringify(tele)});
+    if (ok) process.exit(2);
+  `], { encoding: "utf8", timeout: 8000 });
   const elapsed = Date.now() - started;
-  spawnSync("sudo", ["-n", "chattr", "-i", lock]);
-  assert.equal(saved, false);
+  assert.equal(child.status, 0, child.error?.message || child.stderr || "stale lock removal hung");
   assert.equal(elapsed < 7000, true, `stale lock removal hung for ${elapsed}ms`);
-  fs.rmSync(dir, { recursive: true, force: true });
   console.log("  ✓ an unremovable stale lock returns within the timeout");
 }
 
