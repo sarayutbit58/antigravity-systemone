@@ -4,5 +4,6 @@ node_modules/
 .cache/
 telemetry.json
 *.log
+dashboard-browser.png
 .DS_Store
 Thumbs.db
