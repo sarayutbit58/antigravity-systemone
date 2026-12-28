@@ -31,7 +31,10 @@ graph TD
     %% CLI Surface
     Entry -->|Terminal CLI| CLI[index.mjs Wrapper]
     CLI --> Scanner[scanSkills]
-    Scanner --> Enrich[enrichShortPrompt]
+    Scanner --> PromptOrPicker{Prompt present?}
+    PromptOrPicker -->|Yes| Enrich[enrichShortPrompt]
+    PromptOrPicker -->|Bare -i on a TTY| Picker[Numbered skill picker]
+    Picker --> Inject
     Enrich --> JevAPI[TypeSafe Jev System 1 API]
     
     %% Hook Surface
@@ -39,7 +42,9 @@ graph TD
     Hook --> TransScan[Transcript JSONL Scanner]
     TransScan --> Dedup{alreadyLogged?}
     Dedup -->|Duplicate step_index| Skip[Skip Jev Call]
-    Dedup -->|New Turn| Enrich
+    Dedup -->|New Turn| HookCache{hook-jev-cache hit?}
+    HookCache -->|Yes| Telemetry
+    HookCache -->|No| Enrich
     
     %% Jev Evaluation
     JevAPI --> Mult[Apply Skill Sensitivity Multipliers]
@@ -72,6 +77,7 @@ graph TD
 - **Prompt Extractor & Rewriter (`extractUserPrompt`, `replaceUserPromptInArgs`)**: Safely parses and replaces user intent across flag styles (`-p`, `--prompt`, key=value, interactive, positional).
 - **Context Compressor & Token Pruner (`prunePromptTokens`, `compressContext`, `queryJevCompressor`)**: Protects fenced and inline code blocks via nonce sentinels, strips non-directive HTML comments, collapses repetitive tool logs, Docker layer downloads, and Node/Python internal runtime stack frames, while preserving sequential user instructions.
 - **Parallel Execution**: Runs `inferEffortLevel()` and `queryJevRouter()` in parallel via `Promise.all`; skips `saveTelemetry()` during `--dry-run`.
+- **Bare interactive picker**: `agy-smart -i` with an empty raw prompt, a TTY, discovered skills, and no `--dry-run` prints a numbered skill list. The chosen `name` values go to `createSkillsConfig()`. `all` and empty Enter both launch `agy` with every skill and do not write `skills.json`. `none` hides every scanned folder. Cancel restores the terminal and does not write `skills.json` or launch `agy`.
 - **Skill Discovery Engine (`scanSkills`)**:
   - Hierarchically searches `.agents/skills` (workspace), `~/.agents/skills` (global user), and `~/.gemini/config/skills` (global config).
   - Parses YAML frontmatter (`name`, `description`) with a markdown-body fallback for placeholder descriptions.
@@ -87,6 +93,7 @@ graph TD
 - Integrates directly with Antigravity IDE without altering user CLI habits.
 - Reads execution metadata over `stdin` (`transcriptPath`) and detects model switches via `extractTranscriptModel()`.
 - **`stepIndex` Deduplication**: Checks `(stepIndex, prompt)` tuples so Jev runs once per user prompt instead of on every tool call cycle.
+- **Hook Jev cache**: Successful router and effort results are stored in `hook-jev-cache.json`, keyed by the prompt Jev receives. Entries expire after 6 hours. A later turn with the same inputs skips Jev HTTP, writes telemetry with `cacheHit: true`, and returns `{}`. Errors, empty-answer 200s, and malformed entries are not reused. CLI `cacheTtlMs` stays off unless opted in.
 - Writes `schemaVersion: 2` telemetry entries with `rawProbabilities`, `computeSavings()`, and compression metrics.
 
 ### 3.3. Web Performance Dashboard (`dashboard.mjs`)
@@ -146,5 +153,5 @@ Both weighted `probabilities` and unweighted `rawProbabilities` are stored in `s
 1. **API Key Isolation**: `TYPESAFE_API_KEY` is loaded strictly into local memory via Node's native `process.loadEnvFile`. It is never written to telemetry, logs, or git-tracked files.
 2. **Localhost-Only Dashboard**: `dashboard.mjs` binds to `127.0.0.1`, drops `Access-Control-Allow-Origin: *`, and rejects cross-origin `POST`/`OPTIONS` requests with HTTP `403`.
 3. **XSS Protection**: All dynamic values rendered in the dashboard HTML are escaped via `escapeHtml()`, and interactive buttons pass payloads through `data-*` attributes.
-4. **Data Integrity & Test Isolation**: `atomicWriteJson()` prevents partial/truncated JSON under concurrent writes, corrupt files are backed up rather than overwritten, no fake `seed-*` rows are generated, and tests isolate writes via `AGY_SMART_HOME`.
+4. **Data Integrity & Test Isolation**: `atomicWriteJson()` prevents partial/truncated JSON under concurrent writes, corrupt files are backed up rather than overwritten, no fake `seed-*` rows are generated, and tests isolate writes via `AGY_SMART_HOME`. `test-dashboard-browser.mjs` loads the real dashboard in headless Chrome and checks seeded telemetry plus HTML skill-name escaping.
 5. **Process Sandboxing & Graceful Degradation**: The child process (`agy.exe`) inherits `stdio: "inherit"`, and network timeouts or missing API keys fall back cleanly with `0` reported skill token savings.

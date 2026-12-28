@@ -5,6 +5,7 @@ import * as fs from "node:fs";
 import * as http from "node:http";
 import * as os from "node:os";
 import * as path from "node:path";
+import * as readline from "node:readline";
 import { fileURLToPath } from "node:url";
 
 export function isDirectRun(metaUrl, argv1 = process.argv[1]) {
@@ -1174,6 +1175,9 @@ export async function queryJevRouter(userPrompt, skills, config, apiKey = proces
     }
 
     const data = await res.json();
+    if (!data?.answers || typeof data.answers !== "object" || Array.isArray(data.answers) || Object.keys(data.answers).length === 0) {
+      return { matchedSkills: [], probabilities: {}, latencyMs, error: "Jev response carried no answers" };
+    }
     const probabilities = {};
     const rawProbabilities = {};
     const candidates = [];
@@ -1283,8 +1287,11 @@ export async function inferEffortLevel(prompt, options = {}) {
 
     const data = await res.json();
     const ans = data?.answers?.reasoning_effort;
-    const score = typeof ans?.score === "number" && Number.isFinite(ans.score) ? ans.score : 1.0;
-    const confidence = typeof ans?.confidence === "number" && Number.isFinite(ans.confidence) ? ans.confidence : 0;
+    if (!ans || typeof ans !== "object" || typeof ans.score !== "number" || !Number.isFinite(ans.score)) {
+      return { effort: "medium", score: 1.0, confidence: 0, latencyMs, error: "Jev response carried no answers" };
+    }
+    const score = ans.score;
+    const confidence = typeof ans.confidence === "number" && Number.isFinite(ans.confidence) ? ans.confidence : 0;
     const effort = scoreToEffort(score);
 
     return { effort, score, confidence, latencyMs };
@@ -2046,6 +2053,93 @@ export async function runEval(evalPath, cfg = loadConfig(), options = {}) {
   return { cases: results, summary };
 }
 
+export function hasInteractiveFlag(args) {
+  if (!Array.isArray(args)) return false;
+  for (const arg of args) {
+    if (arg === "--") break;
+    if (arg === "-i" || arg === "--prompt-interactive") return true;
+    if (typeof arg === "string" && (arg.startsWith("-i=") || arg.startsWith("--prompt-interactive="))) return true;
+  }
+  return false;
+}
+
+export function parsePickerSelection(input, skills = []) {
+  const raw = String(input ?? "").trim();
+  if (!raw) return { status: "unfiltered" };
+  const lowered = raw.toLowerCase();
+  if (lowered === "q") return { status: "cancelled", exitCode: 0 };
+  if (lowered === "none") return { status: "selected", skillNames: [] };
+  if (lowered === "all") return { status: "unfiltered" };
+  const parts = raw.split(/[,\s]+/).filter(Boolean);
+  if (!parts.length) return { status: "invalid" };
+  const skillNames = [];
+  const seen = new Set();
+  for (const part of parts) {
+    if (!/^\d+$/.test(part)) return { status: "invalid" };
+    const idx = Number(part);
+    if (idx < 1 || idx > skills.length) return { status: "invalid" };
+    const name = skills[idx - 1]?.name;
+    if (name && !seen.has(name)) {
+      seen.add(name);
+      skillNames.push(name);
+    }
+  }
+  return { status: "selected", skillNames };
+}
+
+function restorePickerStdin(stdin = process.stdin) {
+  try {
+    if (stdin?.isTTY && typeof stdin.setRawMode === "function") stdin.setRawMode(false);
+  } catch {}
+  try { stdin?.pause?.(); } catch {}
+}
+
+async function promptSkillPicker(skills) {
+  const stdin = process.stdin;
+  const stdout = process.stdout;
+  stdout.write("Discovered skills:\n");
+  skills.forEach((skill, i) => {
+    const desc = skill.description ? ` — ${skill.description}` : "";
+    stdout.write(`  ${i + 1}. ${skill.name}${desc}\n`);
+  });
+  stdout.write('Enter numbers separated by commas, "all" or empty to keep every skill, "none" to hide every skill, or q to cancel.\n');
+
+  const rl = readline.createInterface({
+    input: stdin,
+    output: stdout,
+    terminal: Boolean(stdin.isTTY),
+  });
+
+  return await new Promise((resolve) => {
+    let settled = false;
+    const finish = (outcome) => {
+      if (settled) return;
+      settled = true;
+      process.off("SIGINT", onSigInt);
+      try { rl.close(); } catch {}
+      restorePickerStdin(stdin);
+      resolve(outcome);
+    };
+    const onSigInt = () => finish({ status: "cancelled", exitCode: 130 });
+    process.on("SIGINT", onSigInt);
+    rl.on("SIGINT", onSigInt);
+    rl.on("close", () => finish({ status: "cancelled", exitCode: 0 }));
+
+    const ask = () => {
+      rl.question("> ", (line) => {
+        const parsed = parsePickerSelection(line, skills);
+        if (parsed.status === "invalid") {
+          stdout.write("Invalid selection. Try again.\n");
+          ask();
+          return;
+        }
+        finish(parsed);
+      });
+    };
+    ask();
+  });
+}
+
 // ─── CLI entrypoint ─────────────────────────────────────────────────────────
 async function run() {
   const { verbose: flagVerbose, dryRun, dashboard, compress: flagCompress, autoModel: flagAutoModel, noCache, doctor, syncModels, evalPath, profile: flagProfile, agyArgs } = parseFlags(process.argv.slice(2));
@@ -2222,6 +2316,20 @@ async function run() {
 
       if (!dryRun) {
         const { skillsJsonPath, originalContent } = createSkillsConfig(process.cwd(), result.matchedSkills);
+        cleanupHook = () => restoreSkillsConfig(skillsJsonPath, originalContent);
+      }
+    }
+  }
+
+  if (!passThrough && !dryRun && !rawPrompt && hasInteractiveFlag(agyArgs) && process.stdin.isTTY && process.stdout.isTTY) {
+    const skills = scanSkills();
+    if (skills.length) {
+      const outcome = await promptSkillPicker(skills);
+      if (outcome.status === "cancelled") {
+        process.exit(outcome.exitCode ?? 0);
+      }
+      if (outcome.status === "selected") {
+        const { skillsJsonPath, originalContent } = createSkillsConfig(process.cwd(), outcome.skillNames);
         cleanupHook = () => restoreSkillsConfig(skillsJsonPath, originalContent);
       }
     }
