@@ -96,6 +96,9 @@ npm link
 ### Skill filter file
 On a successful CLI route, `agy-smart` writes `.agents/skills.json` at the repository root when the workspace is inside a git or jj repository, otherwise in the current directory. Manifests add to the standard skill folders; they do not replace them. Entry-level `include_only` only narrows what that entry adds. The documented way to hide skills in every location is the top-level `exclude` array ([customization discovery](https://antigravity.google/docs/customization-discovery/)). `agy-smart` writes that array with skill folder names. In matched mode it excludes scanned skills that did not match. In general mode it excludes every scanned skill. Antigravity does not support wildcard exclude patterns such as `.*`. An existing user `skills.json` keeps its other fields when the file is valid JSON; the original file is restored when `agy` exits. In the Antigravity CLI, skills in `~/.gemini/antigravity-cli/skills/` and `~/.gemini/skills/` are not hidden by manifest excludes. The IDE hook does not write this file.
 
+### IDE hook Jev cache
+The PreInvocation hook cannot rewrite the prompt. After a successful Jev router and effort call, it stores the result in `$AGY_SMART_HOME/hook-jev-cache.json`, keyed by the prompt, previous prompt, skill set, threshold, maxSkills, skillWeights, profile, and preserveQualitySkills. A later turn with the same inputs reuses that result, skips the Jev HTTP calls, still writes telemetry with `cacheHit: true`, and returns `{}`. Same-turn `alreadyLogged` dedup still skips both Jev and a duplicate telemetry row. Failed Jev results are not cached. A missing, corrupt, or unwritable cache file is ignored. This cache is separate from the CLI opt-in `cacheTtlMs` path, which stays off by default.
+
 ### Hook command path
 `agy-smart` writes an absolute hook command into `~/.gemini/config/hooks.json`. If you register the hook by hand from `hooks.example.json`, replace `/absolute/path/to/antigravity-systemone/hook.mjs` with the real path of `hook.mjs` on your machine. A relative `./hook.mjs` command fails when Antigravity starts the hook from another working directory.
 
@@ -113,11 +116,14 @@ TYPESAFE_API_KEY=your_typesafe_api_key_here
 
 ## 💻 CLI Usage
 
-Use `agy-smart` exactly as you would use `agy`:
+Use `agy-smart` exactly as you would use `agy`. Bare `agy-smart -i` or `agy-smart --prompt-interactive` on a terminal with no prompt opens a numbered skill picker. Enter numbers separated by commas, `all`, an empty line for none, or `q` to cancel. Selected names go through the same `.agents/skills.json` exclude list used by Jev routing. An empty selection excludes every scanned skill folder. `q` or EOF restores the terminal, skips `skills.json`, skips launching `agy`, and exits 0. Ctrl+C does the same and exits 130. A non-interactive stdin skips the picker and launches `agy`. `-i` with a prompt keeps Jev routing and does not open the picker. If no skills are discovered, the picker is skipped.
 
 ```bash
-# Interactive mode
+# Interactive mode with a prompt: Jev routes skills as usual
 agy-smart -i "Build a responsive React landing page"
+
+# Bare interactive mode: numbered skill picker, then launch agy
+agy-smart -i
 
 # Single prompt (Print mode)
 agy-smart -p "Optimize my postgresql query with joins"
@@ -127,6 +133,9 @@ agy-smart --dry-run -p "Deploy container to Kubernetes cluster"
 
 # Verbose mode: Inspect Noul probability distribution for every skill
 agy-smart --dry-run --verbose -p "Review my GitHub Actions CI workflow"
+
+# Dry-run with bare -i does not open the picker or write skills.json
+agy-smart --dry-run -i
 
 # Launch the Web Performance Dashboard
 agy-smart --dashboard
@@ -190,7 +199,7 @@ Settings can be customized via `~/.gemini/antigravity-cli/agy-smart.config.json`
 | `profile` | `AGY_SMART_PROFILE` | `"default"` | Google SDLC mode preset: `default`, `vibe`, or `prod` |
 | `cacheTtlMs` | `AGY_SMART_CACHE_TTL_MS` | `0` | Opt-in TTL routing cache in ms (`0` = always live; override with `--no-cache`) |
 | `port` | `AGY_DASHBOARD_PORT` | `3737` | Local HTTP port for the web dashboard (binds to `127.0.0.1`) |
-| — | `AGY_SMART_HOME` | `~/.gemini/antigravity-cli` | Override directory for `telemetry.json`, `models-cache.json`, and `agy-smart.config.json` |
+| — | `AGY_SMART_HOME` | `~/.gemini/antigravity-cli` | Override directory for `telemetry.json`, `models-cache.json`, `agy-smart.config.json`, and `hook-jev-cache.json` |
 
 ---
 
@@ -204,6 +213,9 @@ npm test
 
 # Run Web Dashboard API tests
 node test-dashboard.mjs
+
+# Run the headless Chrome dashboard rendering test
+npm run test:browser
 
 # Run E2E & adversarial verification suites
 node test-e2e.mjs
