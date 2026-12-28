@@ -2100,8 +2100,8 @@ export function parsePickerSelection(input, skills = []) {
 export function restorePickerStdin(stdin = process.stdin) {
   try {
     if (stdin?.isTTY && typeof stdin.setRawMode === "function") stdin.setRawMode(false);
-  } catch { /* ignore */ }
-  try { stdin?.pause?.(); } catch { /* ignore */ }
+  } catch {}
+  try { stdin?.pause?.(); } catch {}
 }
 
 export async function promptSkillPicker(skills, options = {}) {
@@ -2126,7 +2126,7 @@ export async function promptSkillPicker(skills, options = {}) {
       if (settled) return;
       settled = true;
       process.off("SIGINT", onSigInt);
-      try { rl.close(); } catch { /* ignore */ }
+      try { rl.close(); } catch {}
       restorePickerStdin(stdin);
       resolve(outcome);
     };

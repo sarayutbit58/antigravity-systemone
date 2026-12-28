@@ -214,6 +214,9 @@ npm test
 # Run Web Dashboard API tests
 node test-dashboard.mjs
 
+# Run the interactive picker and hook cache checks
+node test-interactive-cache.mjs
+
 # Run the headless Chrome dashboard rendering test
 npm run test:browser
 

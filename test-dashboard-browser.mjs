@@ -153,6 +153,12 @@ try {
 
   await cdp(ws, "Runtime.enable");
   await cdp(ws, "Page.enable");
+  await cdp(ws, "Emulation.setDeviceMetricsOverride", {
+    width: 1400,
+    height: 1800,
+    deviceScaleFactor: 1,
+    mobile: false,
+  });
   await cdp(ws, "Page.navigate", { url: pageUrl });
 
   const rendered = await waitFor(async () => {
@@ -166,9 +172,9 @@ try {
       returnByValue: true,
     });
     const value = result.result?.value;
-    if (value?.text && value.text.includes(UNIQUE_PROMPT)) return value;
+    if (value?.text && value.text.includes(UNIQUE_PROMPT) && value.text.includes(XSS_SKILL)) return value;
     return null;
-  }, 15000, "seeded telemetry prompt");
+  }, 15000, "seeded telemetry prompt and skill name");
 
   assert.equal(rendered.text.includes(UNIQUE_PROMPT), true, "seeded prompt must render as text");
   assert.equal(rendered.text.includes(XSS_SKILL), true, "skill name must render as text");
@@ -176,7 +182,10 @@ try {
   assert.equal(rendered.alertScripts, 0, "skill name HTML must not become a script");
   assert.equal(pageErrors.length, 0, `page JavaScript errors: ${pageErrors.join(" | ")}`);
 
-  const shot = await cdp(ws, "Page.captureScreenshot", { format: "png" });
+  await cdp(ws, "Runtime.evaluate", {
+    expression: `document.getElementById("auditSearchInput")?.scrollIntoView({ block: "center" })`,
+  });
+  const shot = await cdp(ws, "Page.captureScreenshot", { format: "png", captureBeyondViewport: true });
   const png = Buffer.from(shot.data, "base64");
   const artifactsDir = "/opt/cursor/artifacts";
   const preferred = path.join(artifactsDir, "dashboard-browser.png");
@@ -189,8 +198,8 @@ try {
   if (chromeErr) console.error(chromeErr.slice(-2000));
   process.exitCode = 1;
 } finally {
-  try { ws?.close(); } catch { /* ignore */ }
-  try { chrome.kill("SIGKILL"); } catch { /* ignore */ }
+  try { ws?.close(); } catch {}
+  try { chrome.kill("SIGKILL"); } catch {}
   await new Promise((resolve) => server.close(resolve));
   restoreEnv();
   fs.rmSync(TEST_HOME, { recursive: true, force: true });

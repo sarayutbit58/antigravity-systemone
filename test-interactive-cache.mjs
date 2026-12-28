@@ -101,7 +101,6 @@ if status is None:
         _, status = os.waitpid(pid, 0)
     except OSError:
         status = 1
-# drain
 end = time.time() + 0.3
 while time.time() < end:
     ready, _, _ = select.select([fd], [], [], 0.05)
@@ -280,11 +279,12 @@ console.log("Running interactive picker and hook cache tests...\n");
       ],
     });
     assert.equal(selected.code, 0, selected.output);
+    const firstListed = selected.output.match(/^\s*1\.\s+(\S+)/m)?.[1];
+    const secondListed = selected.output.match(/^\s*2\.\s+(\S+)/m)?.[1];
+    assert.ok(firstListed && secondListed, selected.output);
     const observed = JSON.parse(fs.readFileSync(path.join(outDir, "skills.json"), "utf8"));
-    const kept = ["docker-expert", "sql-pro"].filter((name) => !observed.exclude.includes(name));
-    const hidden = ["docker-expert", "sql-pro"].filter((name) => observed.exclude.includes(name));
-    assert.equal(kept.length, 1, JSON.stringify(observed));
-    assert.equal(hidden.length, 1, JSON.stringify(observed));
+    assert.equal(observed.exclude.includes(firstListed), false, JSON.stringify(observed));
+    assert.equal(observed.exclude.includes(secondListed), true, JSON.stringify(observed));
     assert.equal(fs.readFileSync(path.join(outDir, "stdin.txt"), "utf8").includes("pty-stdin-ok"), true);
     assert.equal(fs.existsSync(path.join(workspace, ".agents", "skills.json")), false);
 
@@ -416,7 +416,19 @@ console.log("Running interactive picker and hook cache tests...\n");
     ]);
     await runHook({ home, transcript, conversationId: "conv-cache", workspace, extraEnv: envUrl });
     assert.equal(stub.posts.length, 8, `config change posts=${stub.posts.length}`);
-    console.log("  ✓ hook cache hits across turns and misses on prompt, skills, or config changes");
+
+    fs.writeFileSync(path.join(home, "agy-smart.config.json"), JSON.stringify({ threshold: 0.8, maxSkills: 3, profile: "prod" }));
+    writeTranscript(transcript, [
+      "optimize docker build",
+      "optimize docker build",
+      "write a sql query",
+      "optimize docker build",
+      "optimize docker build",
+      "optimize docker build",
+    ]);
+    await runHook({ home, transcript, conversationId: "conv-cache", workspace, extraEnv: envUrl });
+    assert.equal(stub.posts.length, 10, `profile change posts=${stub.posts.length}`);
+    console.log("  ✓ hook cache hits across turns and misses on prompt, skills, config, or profile changes");
   } finally {
     stub.server.close();
     restoreHome();

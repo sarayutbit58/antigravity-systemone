@@ -36,7 +36,7 @@ export function getHookJevCacheKey({ prompt = "", prevContext = "", skills = [],
     skills: skillPart,
     threshold: config?.threshold,
     maxSkills: config?.maxSkills,
-    skillWeights: config?.skillWeights || {},
+    skillWeights: Object.fromEntries(Object.entries(config?.skillWeights || {}).sort()),
     profile: config?.profile || "default",
     preserveQualitySkills: Boolean(config?.preserveQualitySkills),
   });
@@ -86,7 +86,7 @@ export function writeHookJevCache(key, entry, cachePath = getHookJevCachePath())
     };
     const entries = Object.entries(store).sort((a, b) => (b[1]?.ts || 0) - (a[1]?.ts || 0)).slice(0, 200);
     atomicWriteJson(cachePath, Object.fromEntries(entries));
-  } catch { /* ignore unwritable cache */ }
+  } catch {}
 }
 
 export function extractTranscriptModel(lines) {
