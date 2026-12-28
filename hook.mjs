@@ -1,6 +1,8 @@
 #!/usr/bin/env node
+import * as crypto from "node:crypto";
 import * as fs from "node:fs";
-import { scanSkills, queryJevRouter, inferEffortLevel, stripSlashCommands, extractModel, loadConfig, loadEnv, estimateTokens, getTelemetryPath, resolveProfile, isDirectRun } from "./index.mjs";
+import * as path from "node:path";
+import { scanSkills, queryJevRouter, inferEffortLevel, stripSlashCommands, extractModel, loadConfig, loadEnv, estimateTokens, getTelemetryPath, resolveProfile, isDirectRun, getAgySmartHome, atomicWriteJson } from "./index.mjs";
 import { saveTelemetry, extractModelFromSettings } from "./dashboard.mjs";
 
 export function alreadyLogged(prompt, stepIndex, telemetryPath = getTelemetryPath(), conversationKey = "", turnKey = "") {
@@ -16,6 +18,75 @@ export function alreadyLogged(prompt, stepIndex, telemetryPath = getTelemetryPat
       return false;
     });
   } catch { return false; }
+}
+
+export function getHookJevCachePath() {
+  return path.join(getAgySmartHome(), "hook-jev-cache.json");
+}
+
+export function getHookJevCacheKey({ prompt = "", prevContext = "", skills = [], config = {} } = {}) {
+  const skillPart = (Array.isArray(skills) ? skills : []).map((s) => [
+    s?.name || "",
+    s?.description || "",
+    s?.dirPath || "",
+  ]);
+  const payload = JSON.stringify({
+    prompt,
+    prevContext: prevContext || "",
+    skills: skillPart,
+    threshold: config?.threshold,
+    maxSkills: config?.maxSkills,
+    skillWeights: config?.skillWeights || {},
+    profile: config?.profile || "default",
+    preserveQualitySkills: Boolean(config?.preserveQualitySkills),
+  });
+  return crypto.createHash("sha256").update(payload).digest("hex");
+}
+
+export function readHookJevCache(key, cachePath = getHookJevCachePath()) {
+  if (!key) return null;
+  try {
+    if (!fs.existsSync(cachePath)) return null;
+    const store = JSON.parse(fs.readFileSync(cachePath, "utf8"));
+    if (!store || typeof store !== "object" || Array.isArray(store)) return null;
+    const hit = store[key];
+    if (!hit || typeof hit !== "object" || !hit.router || !hit.effort) return null;
+    if (!Array.isArray(hit.router.matchedSkills)) return null;
+    return hit;
+  } catch {
+    return null;
+  }
+}
+
+export function writeHookJevCache(key, entry, cachePath = getHookJevCachePath()) {
+  if (!key || !entry?.router || !entry?.effort) return;
+  if (entry.router.error || entry.effort.error) return;
+  try {
+    let store = {};
+    if (fs.existsSync(cachePath)) {
+      try {
+        const parsed = JSON.parse(fs.readFileSync(cachePath, "utf8"));
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) store = parsed;
+      } catch {
+        store = {};
+      }
+    }
+    store[key] = {
+      ts: typeof entry.ts === "number" ? entry.ts : Date.now(),
+      router: {
+        matchedSkills: entry.router.matchedSkills || [],
+        probabilities: entry.router.probabilities || {},
+        rawProbabilities: entry.router.rawProbabilities || {},
+      },
+      effort: {
+        effort: entry.effort.effort,
+        score: entry.effort.score,
+        confidence: entry.effort.confidence,
+      },
+    };
+    const entries = Object.entries(store).sort((a, b) => (b[1]?.ts || 0) - (a[1]?.ts || 0)).slice(0, 200);
+    atomicWriteJson(cachePath, Object.fromEntries(entries));
+  } catch { /* ignore unwritable cache */ }
 }
 
 export function extractTranscriptModel(lines) {
@@ -120,11 +191,53 @@ async function main() {
       if (lastUserPrompt && conversationKey && !alreadyLogged(lastUserPrompt, lastStepIndex, getTelemetryPath(), conversationKey, turnKey)) {
         const skills = scanSkills(workspaceRoot);
         const cfg = resolveProfile(loadConfig().profile, loadConfig());
+        const cacheKey = getHookJevCacheKey({
+          prompt: lastUserPrompt,
+          prevContext: prevUserPrompt,
+          skills,
+          config: cfg,
+        });
+        const cached = readHookJevCache(cacheKey);
 
-        const [result, effortResult] = await Promise.all([
-          queryJevRouter(lastUserPrompt, skills, cfg, undefined, prevUserPrompt),
-          inferEffortLevel(lastUserPrompt, { timeoutMs: cfg.timeoutMs, prevContext: prevUserPrompt }),
-        ]);
+        let result;
+        let effortResult;
+        let cacheHit = false;
+        if (cached) {
+          cacheHit = true;
+          result = {
+            matchedSkills: cached.router.matchedSkills || [],
+            probabilities: cached.router.probabilities || {},
+            rawProbabilities: cached.router.rawProbabilities || {},
+            latencyMs: 0,
+            cacheHit: true,
+          };
+          effortResult = {
+            effort: cached.effort.effort || "medium",
+            score: typeof cached.effort.score === "number" ? cached.effort.score : 1,
+            confidence: typeof cached.effort.confidence === "number" ? cached.effort.confidence : 0,
+            latencyMs: 0,
+          };
+        } else {
+          [result, effortResult] = await Promise.all([
+            queryJevRouter(lastUserPrompt, skills, cfg, undefined, prevUserPrompt),
+            inferEffortLevel(lastUserPrompt, { timeoutMs: cfg.timeoutMs, prevContext: prevUserPrompt }),
+          ]);
+          if (!result.error && !effortResult.error) {
+            writeHookJevCache(cacheKey, {
+              ts: Date.now(),
+              router: {
+                matchedSkills: result.matchedSkills,
+                probabilities: result.probabilities,
+                rawProbabilities: result.rawProbabilities || {},
+              },
+              effort: {
+                effort: effortResult.effort,
+                score: effortResult.score,
+                confidence: effortResult.confidence,
+              },
+            });
+          }
+        }
 
         const rawTokens = estimateTokens(lastUserPrompt);
         const skillTokensSaved = 0;
@@ -155,6 +268,7 @@ async function main() {
           compressionRatio: 0,
           compressionLatencyMs: 0,
           tokensSaved: 0,
+          cacheHit,
           status: result.error ? "error" : (result.matchedSkills.length > 0 ? "specialized" : "general_mode"),
           probabilities: result.probabilities,
           rawProbabilities: result.rawProbabilities || {},
