@@ -474,6 +474,15 @@ try {
   assert.equal(layout.contextWidth >= 160, true, `prior-context input width ${layout.contextWidth} is too narrow for its placeholder`);
 
   await cdp(ws, "Runtime.evaluate", {
+    expression: `document.getElementById("auditSearchInput")?.scrollIntoView({ block: "center" })`,
+  });
+  const shot = await cdp(ws, "Page.captureScreenshot", { format: "png", captureBeyondViewport: true });
+  const png = Buffer.from(shot.data, "base64");
+  const shotPath = process.env.AGY_DASHBOARD_SCREENSHOT || path.join(os.tmpdir(), "dashboard-browser.png");
+  fs.mkdirSync(path.dirname(shotPath), { recursive: true });
+  fs.writeFileSync(shotPath, png);
+
+  await cdp(ws, "Runtime.evaluate", {
     expression: `document.querySelector('[data-bs-target="#configModal"]')?.click()`,
   });
   await waitFor(async () => {
@@ -484,15 +493,6 @@ try {
     return result.result?.value ? true : null;
   }, 8000, "Router Settings modal");
   assert.equal(pageErrors.length, 0, `page JavaScript errors after Router Settings: ${pageErrors.join(" | ")}`);
-
-  await cdp(ws, "Runtime.evaluate", {
-    expression: `document.getElementById("auditSearchInput")?.scrollIntoView({ block: "center" })`,
-  });
-  const shot = await cdp(ws, "Page.captureScreenshot", { format: "png", captureBeyondViewport: true });
-  const png = Buffer.from(shot.data, "base64");
-  const shotPath = process.env.AGY_DASHBOARD_SCREENSHOT || path.join(os.tmpdir(), "dashboard-browser.png");
-  fs.mkdirSync(path.dirname(shotPath), { recursive: true });
-  fs.writeFileSync(shotPath, png);
   console.log(`Dashboard browser test passed. Screenshot: ${shotPath}`);
 } catch (err) {
   console.error(err);

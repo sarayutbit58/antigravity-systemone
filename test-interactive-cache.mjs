@@ -82,6 +82,9 @@ process.stdin.on("data", (chunk) => {
 });
 `);
   fs.chmodSync(script, 0o755);
+  if (process.platform === "win32") {
+    fs.writeFileSync(path.join(binDir, "agy.cmd"), "@echo off\r\nnode \"%~dp0agy\" %*\r\n");
+  }
 }
 
 function pythonPtyAvailable() {
