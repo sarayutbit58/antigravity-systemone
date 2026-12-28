@@ -550,8 +550,10 @@ function calculateMetrics(logs, totalSkills = 54, customBrainDir = null) {
       continue;
     }
 
-    totalLatency += Number(row.latencyMs) || 0;
-    latencyCount++;
+    if (!row.cacheHit) {
+      totalLatency += Number(row.latencyMs) || 0;
+      latencyCount++;
+    }
 
     totalSkillSaved += row.skillTokensSaved;
     totalCompTokensSaved += row.compressionTokensSaved;
@@ -1643,7 +1645,7 @@ function renderDashboardHtml() {
     }
     /* Offline layout fallback (keeps dashboard usable if CDN CSS fails) */
     .container-fluid { width: 100%; margin: 0 auto; box-sizing: border-box; }
-    .row { display: flex; flex-wrap: wrap; gap: 0.75rem; }
+    .row { display: flex; flex-wrap: wrap; }
     .d-flex { display: flex; }
     .flex-wrap { flex-wrap: wrap; }
     .flex-column { flex-direction: column; }
@@ -1697,10 +1699,10 @@ function renderDashboardHtml() {
         </div>
       </div>
       <div class="d-flex align-items-center gap-2 mt-2 mt-sm-0 flex-wrap">
-        <span id="discoveredModelBadge" class="badge bg-primary bg-opacity-15 text-info border border-info border-opacity-25 mono small py-1 px-2 d-flex align-items-center gap-1">
+        <span id="discoveredModelBadge" class="badge bg-primary bg-opacity-10 text-info border border-info border-opacity-25 mono small py-1 px-2 d-flex align-items-center gap-1">
           <span class="pulse-dot me-1"></span> Active: <span id="discoveredModelName" class="fw-bold">Detecting...</span>
         </span>
-        <span id="sseLiveBadge" class="badge bg-success bg-opacity-15 text-success border border-success border-opacity-25 mono small py-1 px-2 d-flex align-items-center gap-1" title="Real-time Server-Sent Events stream active">
+        <span id="sseLiveBadge" class="badge bg-success bg-opacity-10 text-success-emphasis border border-success border-opacity-25 mono small py-1 px-2 d-flex align-items-center gap-1" title="Real-time Server-Sent Events stream active">
           <span class="pulse-dot me-1"></span> Live SSE
         </span>
         <button id="btnTogglePip" class="btn btn-sm btn-outline-info d-flex align-items-center gap-1" onclick="togglePipMode()" title="Toggle Compact Desktop PiP Overlay">
@@ -1825,7 +1827,7 @@ function renderDashboardHtml() {
         <div class="card h-100 p-3">
           <div class="d-flex justify-content-between align-items-center mb-2">
             <span class="text-secondary small fw-bold text-uppercase">Avg Response Speed</span>
-            <span class="badge bg-success bg-opacity-10 text-success border border-success border-opacity-25">Ultra Fast</span>
+            <span class="badge bg-success bg-opacity-10 text-success-emphasis border border-success border-opacity-25">Ultra Fast</span>
           </div>
           <div class="meter-circle my-1">
             <svg class="meter-gauge-svg" viewBox="0 0 100 100">
@@ -1875,7 +1877,7 @@ function renderDashboardHtml() {
         <div class="card h-100 p-3">
           <div class="d-flex justify-content-between align-items-center mb-2">
             <span class="text-secondary small fw-bold text-uppercase">Context Compressor Savings</span>
-            <span class="badge bg-purple bg-opacity-10 text-purple border border-purple border-opacity-25" style="color:#bc8cff; border-color:#bc8cff40;">Pruning</span>
+            <span class="badge bg-purple bg-opacity-10 text-purple border border-purple border-opacity-25" style="color:#6f42c1; border-color:#6f42c140;">Pruning</span>
           </div>
           <div class="meter-circle my-1">
             <svg class="meter-gauge-svg" viewBox="0 0 100 100">
@@ -2029,16 +2031,16 @@ function renderDashboardHtml() {
             </div>
 
             <div class="row g-2 mb-3">
-              <div class="col-12 col-md-8">
+              <div class="col-12">
                 <input type="text" id="testPromptInput" class="form-control mono bg-dark border-secondary text-light" placeholder="e.g. continue or optimize postgresql query" value="optimize postgresql query with joins">
               </div>
+              <div class="col-12 col-md-8">
+                <input type="text" id="testContextInput" class="form-control mono bg-dark border-secondary text-light" placeholder="Prior context (optional)">
+              </div>
               <div class="col-12 col-md-4">
-                <div class="input-group">
-                  <input type="text" id="testContextInput" class="form-control mono bg-dark border-secondary text-light" placeholder="Prior context (optional)">
-                  <button class="btn btn-primary fw-bold px-3" id="btnTestPrompt" onclick="runLiveTest()">
-                    Meter Query
-                  </button>
-                </div>
+                <button class="btn btn-primary fw-bold px-3 w-100" id="btnTestPrompt" onclick="runLiveTest()">
+                  Meter Query
+                </button>
               </div>
             </div>
 
@@ -2048,7 +2050,7 @@ function renderDashboardHtml() {
                 <span class="small fw-bold">Live Execution Metrics</span>
                 <div class="d-flex gap-2 align-items-center flex-wrap">
                   <span id="liveEffortBadge" class="badge mono fs-6" style="display: none;">EFFORT: --</span>
-                  <span id="liveCostBadge" class="badge bg-success bg-opacity-25 text-success border border-success border-opacity-25 mono fs-6" style="display: none;">SAVED: $0.0000</span>
+                  <span id="liveCostBadge" class="badge bg-success bg-opacity-25 text-success-emphasis border border-success border-opacity-25 mono fs-6" style="display: none;">SAVED: $0.0000</span>
                   <span id="liveLatencyBadge" class="badge bg-success mono fs-6">0 ms</span>
                 </div>
               </div>
@@ -2158,7 +2160,7 @@ function renderDashboardHtml() {
       <div class="card-header d-flex flex-wrap justify-content-between align-items-center gap-2">
         <div class="d-flex align-items-center gap-2">
           <span>🧩 Installed Skills Catalog & Routing Matrix</span>
-          <span id="catalogCountBadge" class="badge bg-primary bg-opacity-25 text-info border border-info border-opacity-25">54 Skills</span>
+          <span id="catalogCountBadge" class="badge bg-primary bg-opacity-25 text-primary-emphasis border border-info border-opacity-25">54 Skills</span>
         </div>
         <div class="d-flex gap-2 align-items-center flex-wrap">
           <button type="button" class="btn btn-sm btn-outline-warning fw-bold d-flex align-items-center gap-1" id="btnAutoCalibrate" onclick="autoCalibrateAll()" title="Auto-calibrate all skill sensitivity multipliers from empirical telemetry">
@@ -2187,7 +2189,7 @@ function renderDashboardHtml() {
       <div class="d-flex align-items-center gap-2">
         <span class="pulse-dot"></span>
         <span class="fw-bold fs-6 text-light mono">agy-smart</span>
-        <span id="pipSseStatus" class="badge bg-success bg-opacity-25 text-success mono x-small">LIVE</span>
+        <span id="pipSseStatus" class="badge bg-success bg-opacity-25 text-success-emphasis mono x-small">LIVE</span>
       </div>
       <button type="button" id="btnPipExpand" class="btn btn-sm btn-outline-secondary py-0 px-2 x-small mono" onclick="togglePipMode()" title="Switch to Full Dashboard">
         ⤢ Expand
@@ -2597,7 +2599,7 @@ function renderDashboardHtml() {
           if (rec.delta > 0) {
             calibBadgeHtml = \`
               <div class="d-flex justify-content-between align-items-center mt-2 pt-1 border-top border-secondary-subtle">
-                <span class="badge bg-success bg-opacity-25 text-success border border-success border-opacity-25 mono x-small" title="\${safeReason}">
+                <span class="badge bg-success bg-opacity-25 text-success-emphasis border border-success border-opacity-25 mono x-small" title="\${safeReason}">
                   +\${rec.delta.toFixed(1)}x rec (\${rec.recommended.toFixed(1)}x)
                 </span>
                 <button type="button" class="btn btn-sm btn-outline-info px-1 py-0 x-small mono fw-bold" data-skill="\${safeName}" onclick="applySingleCalibration(this.dataset.skill, \${rec.recommended})">
@@ -2607,7 +2609,7 @@ function renderDashboardHtml() {
           } else if (rec.delta < 0) {
             calibBadgeHtml = \`
               <div class="d-flex justify-content-between align-items-center mt-2 pt-1 border-top border-secondary-subtle">
-                <span class="badge bg-warning bg-opacity-25 text-warning border border-warning border-opacity-25 mono x-small" title="\${safeReason}">
+                <span class="badge bg-warning bg-opacity-25 text-warning-emphasis border border-warning border-opacity-25 mono x-small" title="\${safeReason}">
                   \${rec.delta.toFixed(1)}x rec (\${rec.recommended.toFixed(1)}x)
                 </span>
                 <button type="button" class="btn btn-sm btn-outline-info px-1 py-0 x-small mono fw-bold" data-skill="\${safeName}" onclick="applySingleCalibration(this.dataset.skill, \${rec.recommended})">
@@ -2630,7 +2632,7 @@ function renderDashboardHtml() {
               <div>
                 <div class="d-flex justify-content-between align-items-start mb-2">
                   <span class="mono fw-bold text-info fs-6">\${safeName}</span>
-                  <span class="badge \${isTriggered ? 'bg-success bg-opacity-25 text-success border border-success border-opacity-25' : 'bg-secondary bg-opacity-25 text-secondary'} mono">
+                  <span class="badge \${isTriggered ? 'bg-success bg-opacity-25 text-success-emphasis border border-success border-opacity-25' : 'bg-secondary bg-opacity-25 text-secondary'} mono">
                     \${hits} hits (\${rate}%)
                   </span>
                 </div>
@@ -2829,7 +2831,7 @@ function renderDashboardHtml() {
           const timeStr = d.toLocaleTimeString();
           let skillsHtml = '';
           if (l.status === 'error' || l.isError) {
-            skillsHtml = '<span class="badge bg-danger bg-opacity-25 text-danger border border-danger border-opacity-25">Error</span>';
+            skillsHtml = '<span class="badge bg-danger bg-opacity-25 text-danger-emphasis border border-danger border-opacity-25">Error</span>';
           } else if (l.matchedSkills && l.matchedSkills.length > 0) {
             skillsHtml = l.matchedSkills.map(s => \`<span class="badge badge-skill me-1 mb-1">\${escapeHtml(s)}</span>\`).join('');
           } else {
@@ -2837,19 +2839,19 @@ function renderDashboardHtml() {
           }
           const eff = (l.effort || 'medium').toLowerCase();
           const effBadgeClass = eff === 'low'
-            ? 'bg-success bg-opacity-25 text-success border border-success border-opacity-25'
+            ? 'bg-success bg-opacity-25 text-success-emphasis border border-success border-opacity-25'
             : eff === 'high'
-            ? 'bg-danger bg-opacity-25 text-danger border border-danger border-opacity-25'
-            : 'bg-warning bg-opacity-25 text-warning border border-warning border-opacity-25';
+            ? 'bg-danger bg-opacity-25 text-danger-emphasis border border-danger border-opacity-25'
+            : 'bg-warning bg-opacity-25 text-warning-emphasis border border-warning border-opacity-25';
 
           const mKey = (l.model || 'unknown').toLowerCase();
           let badgeColor = 'bg-secondary bg-opacity-25 text-light';
           if (mKey.includes('claude') || mKey.includes('sonnet') || mKey.includes('opus')) {
-            badgeColor = 'bg-primary bg-opacity-20 text-info border border-info border-opacity-25';
+            badgeColor = 'bg-primary bg-opacity-25 text-info border border-info border-opacity-25';
           } else if (mKey.includes('gemini') || mKey.includes('flash') || mKey.includes('pro')) {
-            badgeColor = 'bg-info bg-opacity-20 text-primary border border-primary border-opacity-25';
+            badgeColor = 'bg-info bg-opacity-25 text-primary border border-primary border-opacity-25';
           } else if (mKey.includes('gpt') || mKey.includes('oss')) {
-            badgeColor = 'bg-success bg-opacity-20 text-success border border-success border-opacity-25';
+            badgeColor = 'bg-success bg-opacity-25 text-success-emphasis border border-success border-opacity-25';
           }
 
           const modelName = l.modelName || l.model || 'Unknown model';
@@ -2868,7 +2870,7 @@ function renderDashboardHtml() {
               <td class="text-truncate" style="max-width: 260px;" title="\${safePrompt}">\${safePrompt}</td>
               <td class="text-center"><span class="badge \${effBadgeClass} mono x-small">\${escapeHtml(eff.toUpperCase())}</span></td>
               <td>\${compBadge}\${skillsHtml}</td>
-              <td class="mono text-end \${Number(l.latencyMs) < 1000 ? 'text-success' : 'text-warning'}">\${escapeHtml(String(l.latencyMs ?? 0))}ms</td>
+              <td class="mono text-end \${Number(l.latencyMs) < 1000 ? 'text-success' : 'text-warning'}">\${l.cacheHit ? '<span class="badge bg-info bg-opacity-25 text-primary border border-primary border-opacity-25 me-1">cached</span>' : ''}\${escapeHtml(String(l.latencyMs ?? 0))}ms</td>
               <td class="mono text-end text-info">+\${tokSavedTotal.toLocaleString()}</td>
               <td class="mono text-end text-success fw-bold">\${costDisplay}</td>
             </tr>
@@ -3119,11 +3121,11 @@ function renderDashboardHtml() {
       const badge = document.getElementById('sseLiveBadge');
       if (badge) {
         if (connected) {
-          badge.className = 'badge bg-success bg-opacity-15 text-success border border-success border-opacity-25 mono small py-1 px-2 d-flex align-items-center gap-1';
+          badge.className = 'badge bg-success bg-opacity-10 text-success-emphasis border border-success border-opacity-25 mono small py-1 px-2 d-flex align-items-center gap-1';
           badge.innerHTML = '<span class="pulse-dot me-1"></span> Live SSE';
           badge.title = 'Real-time Server-Sent Events stream active';
         } else {
-          badge.className = 'badge bg-info bg-opacity-15 text-info border border-info border-opacity-40 mono small py-1 px-2 d-flex align-items-center gap-1';
+          badge.className = 'badge bg-info bg-opacity-10 text-info-emphasis border border-info border-opacity-25 mono small py-1 px-2 d-flex align-items-center gap-1';
           badge.innerHTML = '<span class="me-1 text-warning">⚠️</span> <span class="text-info fw-bold">Polling (2s)</span>';
           badge.title = 'SSE stream disconnected. Polling fallback active.';
         }
@@ -3131,7 +3133,7 @@ function renderDashboardHtml() {
       const pipStatus = document.getElementById('pipSseStatus');
       if (pipStatus) {
         pipStatus.textContent = connected ? 'LIVE' : 'POLL';
-        pipStatus.className = 'badge mono x-small ' + (connected ? 'bg-success bg-opacity-25 text-success' : 'bg-info bg-opacity-25 text-info border border-info border-opacity-25 fw-bold');
+        pipStatus.className = 'badge mono x-small ' + (connected ? 'bg-success bg-opacity-25 text-success-emphasis' : 'bg-info bg-opacity-25 text-info-emphasis border border-info border-opacity-25 fw-bold');
       }
     }
 

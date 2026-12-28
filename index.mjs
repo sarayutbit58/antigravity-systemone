@@ -1175,6 +1175,9 @@ export async function queryJevRouter(userPrompt, skills, config, apiKey = proces
     }
 
     const data = await res.json();
+    if (!data?.answers || typeof data.answers !== "object" || Array.isArray(data.answers) || Object.keys(data.answers).length === 0) {
+      return { matchedSkills: [], probabilities: {}, latencyMs, error: "Jev response carried no answers" };
+    }
     const probabilities = {};
     const rawProbabilities = {};
     const candidates = [];
@@ -1284,8 +1287,11 @@ export async function inferEffortLevel(prompt, options = {}) {
 
     const data = await res.json();
     const ans = data?.answers?.reasoning_effort;
-    const score = typeof ans?.score === "number" && Number.isFinite(ans.score) ? ans.score : 1.0;
-    const confidence = typeof ans?.confidence === "number" && Number.isFinite(ans.confidence) ? ans.confidence : 0;
+    if (!ans || typeof ans !== "object" || typeof ans.score !== "number" || !Number.isFinite(ans.score)) {
+      return { effort: "medium", score: 1.0, confidence: 0, latencyMs, error: "Jev response carried no answers" };
+    }
+    const score = ans.score;
+    const confidence = typeof ans.confidence === "number" && Number.isFinite(ans.confidence) ? ans.confidence : 0;
     const effort = scoreToEffort(score);
 
     return { effort, score, confidence, latencyMs };
@@ -2057,29 +2063,12 @@ export function hasInteractiveFlag(args) {
   return false;
 }
 
-export function decideInteractivePicker({
-  args = [],
-  prompt = "",
-  dryRun = false,
-  passThrough = false,
-  stdinIsTTY = false,
-  stdoutIsTTY = false,
-  skillCount = 0,
-} = {}) {
-  if (!hasInteractiveFlag(args)) return null;
-  if (passThrough) return { status: "skipped", reason: "passthrough" };
-  if (dryRun) return { status: "skipped", reason: "dry-run" };
-  if (prompt) return { status: "skipped", reason: "has-prompt" };
-  if (!stdinIsTTY || !stdoutIsTTY) return { status: "skipped", reason: "not-tty" };
-  if (!skillCount) return { status: "skipped", reason: "no-skills" };
-  return { status: "open" };
-}
-
 export function parsePickerSelection(input, skills = []) {
   const raw = String(input ?? "").trim();
-  if (!raw) return { status: "selected", skillNames: [] };
+  if (!raw) return { status: "unfiltered" };
   const lowered = raw.toLowerCase();
   if (lowered === "q") return { status: "cancelled", exitCode: 0 };
+  if (lowered === "none") return { status: "selected", skillNames: [] };
   if (lowered === "all") return { status: "selected", skillNames: skills.map((s) => s.name).filter(Boolean) };
   const parts = raw.split(/[,\s]+/).filter(Boolean);
   const skillNames = [];
@@ -2112,7 +2101,7 @@ export async function promptSkillPicker(skills, options = {}) {
     const desc = skill.description ? ` — ${skill.description}` : "";
     stdout.write(`  ${i + 1}. ${skill.name}${desc}\n`);
   });
-  stdout.write('Enter numbers separated by commas, "all", empty for none, or q to cancel.\n');
+  stdout.write('Enter numbers separated by commas, "all", empty to keep every skill, "none" to hide every skill, or q to cancel.\n');
 
   const rl = readline.createInterface({
     input: stdin,
@@ -2331,18 +2320,9 @@ async function run() {
     }
   }
 
-  if (!passThrough && !prompt && hasInteractiveFlag(agyArgs)) {
+  if (!passThrough && !dryRun && !rawPrompt && hasInteractiveFlag(agyArgs) && process.stdin.isTTY && process.stdout.isTTY) {
     const skills = scanSkills();
-    const decision = decideInteractivePicker({
-      args: agyArgs,
-      prompt,
-      dryRun,
-      passThrough,
-      stdinIsTTY: Boolean(process.stdin.isTTY),
-      stdoutIsTTY: Boolean(process.stdout.isTTY),
-      skillCount: skills.length,
-    });
-    if (decision?.status === "open") {
+    if (skills.length) {
       const outcome = await promptSkillPicker(skills);
       if (outcome.status === "cancelled") {
         process.exit(outcome.exitCode ?? 0);

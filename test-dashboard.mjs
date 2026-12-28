@@ -85,6 +85,18 @@ server.listen(0, async () => {
     assert.ok(metrics.config && typeof metrics.config.threshold === "number", "metrics.config should exist");
     console.log(`  ✓ GET /api/metrics (Requests: ${metrics.totalRequests}, Active: ${metrics.discoveredActiveModel.name}, Avg Latency: ${metrics.avgLatencyMs}ms, Tokens Saved: ${metrics.totalTokensSaved}, Est Cost Saved: $${metrics.estimatedCostSavedUsd}, Models: ${metrics.models.length})`);
 
+    const telePath = path.join(TEST_HOME, "telemetry.json");
+    const priorTele = fs.existsSync(telePath) ? fs.readFileSync(telePath, "utf8") : null;
+    fs.writeFileSync(telePath, JSON.stringify([
+      { schemaVersion: 2, id: "live-1", timestamp: Date.now(), prompt: "live row", model: "gemini-3-8-flash", effort: "medium", matchedSkills: ["sql-pro"], latencyMs: 420, cacheHit: false, totalSkills: 1, skillTokensSaved: 4, tokensSaved: 4, status: "specialized" },
+      { schemaVersion: 2, id: "cached-1", timestamp: Date.now() - 1, prompt: "cached row", model: "gemini-3-8-flash", effort: "medium", matchedSkills: ["sql-pro"], latencyMs: 0, cacheHit: true, totalSkills: 1, skillTokensSaved: 4, tokensSaved: 4, status: "specialized" },
+    ]));
+    const cachedMetrics = JSON.parse((await get("/api/metrics")).body);
+    assert.equal(cachedMetrics.avgLatencyMs, 420, `cached 0ms rows must not pull the Jev average down, got ${cachedMetrics.avgLatencyMs}`);
+    if (priorTele === null) fs.rmSync(telePath, { force: true });
+    else fs.writeFileSync(telePath, priorTele);
+    console.log("  ✓ GET /api/metrics ignores cached 0ms rows in the Jev latency average");
+
     // 2.5 Test GET /api/models and search
     const modelsRes = await get("/api/models");
     assert.equal(modelsRes.status, 200, "/api/models should return 200");

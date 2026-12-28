@@ -77,7 +77,7 @@ graph TD
 - **Prompt Extractor & Rewriter (`extractUserPrompt`, `replaceUserPromptInArgs`)**: Safely parses and replaces user intent across flag styles (`-p`, `--prompt`, key=value, interactive, positional).
 - **Context Compressor & Token Pruner (`prunePromptTokens`, `compressContext`, `queryJevCompressor`)**: Protects fenced and inline code blocks via nonce sentinels, strips non-directive HTML comments, collapses repetitive tool logs, Docker layer downloads, and Node/Python internal runtime stack frames, while preserving sequential user instructions.
 - **Parallel Execution**: Runs `inferEffortLevel()` and `queryJevRouter()` in parallel via `Promise.all`; skips `saveTelemetry()` during `--dry-run`.
-- **Bare interactive picker**: `agy-smart -i` with no prompt, a TTY, discovered skills, and no `--dry-run` prints a numbered skill list. The chosen `name` values go to `createSkillsConfig()`. Cancel restores the terminal and does not write `skills.json` or launch `agy`.
+- **Bare interactive picker**: `agy-smart -i` with an empty raw prompt, a TTY, discovered skills, and no `--dry-run` prints a numbered skill list. The chosen `name` values go to `createSkillsConfig()`. Empty Enter launches `agy` with every skill and does not write `skills.json`. `none` hides every scanned folder. Cancel restores the terminal and does not write `skills.json` or launch `agy`.
 - **Skill Discovery Engine (`scanSkills`)**:
   - Hierarchically searches `.agents/skills` (workspace), `~/.agents/skills` (global user), and `~/.gemini/config/skills` (global config).
   - Parses YAML frontmatter (`name`, `description`) with a markdown-body fallback for placeholder descriptions.
@@ -93,7 +93,7 @@ graph TD
 - Integrates directly with Antigravity IDE without altering user CLI habits.
 - Reads execution metadata over `stdin` (`transcriptPath`) and detects model switches via `extractTranscriptModel()`.
 - **`stepIndex` Deduplication**: Checks `(stepIndex, prompt)` tuples so Jev runs once per user prompt instead of on every tool call cycle.
-- **Hook Jev cache**: Successful router and effort results are stored in `hook-jev-cache.json`. A later turn with the same prompt and routing inputs skips Jev HTTP, writes telemetry with `cacheHit: true`, and returns `{}`. Errors are not cached. CLI `cacheTtlMs` stays off unless opted in.
+- **Hook Jev cache**: Successful router and effort results are stored in `hook-jev-cache.json`, keyed by the prompt Jev receives. Entries expire after 6 hours. A later turn with the same inputs skips Jev HTTP, writes telemetry with `cacheHit: true`, and returns `{}`. Errors, empty-answer 200s, and malformed entries are not reused. CLI `cacheTtlMs` stays off unless opted in.
 - Writes `schemaVersion: 2` telemetry entries with `rawProbabilities`, `computeSavings()`, and compression metrics.
 
 ### 3.3. Web Performance Dashboard (`dashboard.mjs`)

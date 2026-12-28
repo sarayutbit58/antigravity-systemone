@@ -6,18 +6,45 @@ import * as path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import {
-  decideInteractivePicker,
   hasInteractiveFlag,
   parsePickerSelection,
 } from "./index.mjs";
-import { alreadyLogged } from "./hook.mjs";
+import { alreadyLogged, getHookJevCacheKey, readHookJevCache, writeHookJevCache } from "./hook.mjs";
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 const PREV_HOME = process.env.HOME;
+const PREV_USERPROFILE = process.env.USERPROFILE;
+const PREV_AGY_ENV = Object.fromEntries(
+  Object.entries(process.env).filter(([key]) => key.startsWith("AGY_SMART_"))
+);
+const LONG_PROMPT = "optimize the docker image build pipeline for production deploys";
+const OTHER_LONG_PROMPT = "write a sql query for the reporting warehouse tonight please";
 
-function restoreHome() {
+for (const key of Object.keys(process.env)) {
+  if (key.startsWith("AGY_SMART_")) delete process.env[key];
+}
+
+function restoreEnv() {
   if (PREV_HOME === undefined) delete process.env.HOME;
   else process.env.HOME = PREV_HOME;
+  if (PREV_USERPROFILE === undefined) delete process.env.USERPROFILE;
+  else process.env.USERPROFILE = PREV_USERPROFILE;
+  for (const key of Object.keys(process.env)) {
+    if (key.startsWith("AGY_SMART_")) delete process.env[key];
+  }
+  Object.assign(process.env, PREV_AGY_ENV);
+}
+
+function isolatedEnv(extra = {}) {
+  const env = { ...process.env, ...extra };
+  for (const key of Object.keys(env)) {
+    if (key.startsWith("AGY_SMART_") && extra[key] === undefined) delete env[key];
+  }
+  if (extra.HOME) {
+    env.HOME = extra.HOME;
+    env.USERPROFILE = extra.USERPROFILE || extra.HOME;
+  }
+  return env;
 }
 
 function writeSkill(root, folder, name, description) {
@@ -35,7 +62,7 @@ function makeWorkspace(prefix) {
 function writeFakeAgy(binDir, outDir) {
   const script = path.join(binDir, "agy");
   fs.writeFileSync(script, `#!/usr/bin/env node
-import * as fs from "node:fs";
+const fs = require("fs");
 const outDir = ${JSON.stringify(outDir)};
 fs.mkdirSync(outDir, { recursive: true });
 const skillsPath = ".agents/skills.json";
@@ -43,22 +70,24 @@ fs.writeFileSync(outDir + "/skills.json", fs.existsSync(skillsPath) ? fs.readFil
 fs.writeFileSync(outDir + "/argv.json", JSON.stringify(process.argv.slice(2)));
 fs.writeFileSync(outDir + "/started", "1");
 process.stdout.write("FAKE_AGY_READY\\n");
+if (!process.stdin.isTTY) process.exit(0);
 process.stdin.setEncoding("utf8");
 let buf = "";
-const timer = setTimeout(() => {
-  fs.writeFileSync(outDir + "/stdin.txt", buf);
-  process.exit(0);
-}, 4000);
 process.stdin.on("data", (chunk) => {
   buf += chunk;
   if (buf.includes("\\n")) {
-    clearTimeout(timer);
     fs.writeFileSync(outDir + "/stdin.txt", buf);
     process.exit(0);
   }
 });
 `);
   fs.chmodSync(script, 0o755);
+}
+
+function pythonPtyAvailable() {
+  if (process.platform === "win32") return false;
+  const probe = spawnSync("python3", ["-c", "import pty"], { encoding: "utf8" });
+  return probe.status === 0;
 }
 
 function runPty(args, { cwd, env, waits, timeoutMs = 10000 }) {
@@ -93,14 +122,18 @@ while time.time() < deadline:
         status = st
         break
 if status is None:
-    try:
-        os.kill(pid, signal.SIGTERM)
-    except OSError:
-        pass
-    try:
-        _, status = os.waitpid(pid, 0)
-    except OSError:
-        status = 1
+    wpid, st = os.waitpid(pid, os.WNOHANG)
+    if wpid:
+        status = st
+    else:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+        try:
+            _, status = os.waitpid(pid, 0)
+        except OSError:
+            status = 1
 end = time.time() + 0.3
 while time.time() < end:
     ready, _, _ = select.select([fd], [], [], 0.05)
@@ -134,7 +167,7 @@ sys.stdout.write(json.dumps({"code": code, "output": output.decode("utf-8", "rep
   return JSON.parse(result.stdout);
 }
 
-function startJevStub({ fail = false } = {}) {
+function startJevStub({ fail = false, emptyAnswers = false } = {}) {
   const posts = [];
   const server = http.createServer((req, res) => {
     let body = "";
@@ -146,6 +179,11 @@ function startJevStub({ fail = false } = {}) {
       if (fail) {
         res.writeHead(500, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ error: "stub fail" }));
+        return;
+      }
+      if (emptyAnswers) {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ answers: {} }));
         return;
       }
       const answers = {};
@@ -168,13 +206,13 @@ function startJevStub({ fail = false } = {}) {
 function runHook({ home, transcript, conversationId, workspace, extraEnv = {} }) {
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [path.join(ROOT, "hook.mjs")], {
-      env: {
-        ...process.env,
+      env: isolatedEnv({
         HOME: home,
+        USERPROFILE: home,
         AGY_SMART_HOME: home,
         TYPESAFE_API_KEY: "test-key",
         ...extraEnv,
-      },
+      }),
       stdio: ["pipe", "pipe", "pipe"],
     });
     let stdout = "";
@@ -203,6 +241,10 @@ function writeTranscript(file, prompts) {
   fs.writeFileSync(file, lines.join("\n") + "\n");
 }
 
+function repeatPrompt(prompt, count) {
+  return Array.from({ length: count }, () => prompt);
+}
+
 console.log("Running interactive picker and hook cache tests...\n");
 
 {
@@ -211,28 +253,13 @@ console.log("Running interactive picker and hook cache tests...\n");
   assert.equal(hasInteractiveFlag(["-i", "hello"]), true);
   assert.equal(hasInteractiveFlag(["--", "-i"]), false);
   assert.equal(hasInteractiveFlag(["-p", "hello"]), false);
-  assert.deepEqual(
-    decideInteractivePicker({ args: ["-i"], prompt: "", dryRun: false, passThrough: false, stdinIsTTY: true, stdoutIsTTY: true, skillCount: 2 }),
-    { status: "open" }
-  );
-  assert.deepEqual(
-    decideInteractivePicker({ args: ["-i"], prompt: "", dryRun: false, passThrough: false, stdinIsTTY: false, stdoutIsTTY: true, skillCount: 2 }),
-    { status: "skipped", reason: "not-tty" }
-  );
-  assert.deepEqual(
-    decideInteractivePicker({ args: ["-i", "hello"], prompt: "hello", dryRun: false, passThrough: false, stdinIsTTY: true, stdoutIsTTY: true, skillCount: 2 }),
-    { status: "skipped", reason: "has-prompt" }
-  );
-  assert.deepEqual(
-    decideInteractivePicker({ args: ["--dry-run", "-i"], prompt: "", dryRun: true, passThrough: false, stdinIsTTY: true, stdoutIsTTY: true, skillCount: 2 }),
-    { status: "skipped", reason: "dry-run" }
-  );
   const skills = [{ name: "docker-expert" }, { name: "sql-pro" }];
   assert.deepEqual(parsePickerSelection("1", skills), { status: "selected", skillNames: ["docker-expert"] });
   assert.deepEqual(parsePickerSelection("all", skills), { status: "selected", skillNames: ["docker-expert", "sql-pro"] });
-  assert.deepEqual(parsePickerSelection("", skills), { status: "selected", skillNames: [] });
+  assert.deepEqual(parsePickerSelection("", skills), { status: "unfiltered" });
+  assert.deepEqual(parsePickerSelection("none", skills), { status: "selected", skillNames: [] });
   assert.deepEqual(parsePickerSelection("q", skills), { status: "cancelled", exitCode: 0 });
-  console.log("  ✓ picker helpers parse flags, skip reasons, and selections");
+  console.log("  ✓ picker helpers parse flags and selections");
 }
 
 {
@@ -246,6 +273,40 @@ console.log("Running interactive picker and hook cache tests...\n");
 }
 
 {
+  const keyA = getHookJevCacheKey({ prompt: LONG_PROMPT, prevContext: "", skills: [], config: {} });
+  const keyB = getHookJevCacheKey({ prompt: LONG_PROMPT, prevContext: "earlier topic", skills: [], config: {} });
+  assert.equal(keyA, keyB, "long prompt cache key must ignore unused prevContext");
+  const shortA = getHookJevCacheKey({ prompt: "continue", prevContext: "docker build", skills: [], config: {} });
+  const shortB = getHookJevCacheKey({ prompt: "continue", prevContext: "sql query", skills: [], config: {} });
+  assert.notEqual(shortA, shortB, "short prompt cache key must follow the enriched Jev prompt");
+
+  const cacheDir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-cache-validate-"));
+  const cachePath = path.join(cacheDir, "hook-jev-cache.json");
+  const valid = {
+    ts: Date.now(),
+    router: { matchedSkills: ["docker-expert"], probabilities: { "docker-expert": 0.9 }, rawProbabilities: { "docker-expert": 0.9 } },
+    effort: { effort: "medium", score: 1.2, confidence: 0.8 },
+  };
+  writeHookJevCache("valid", valid, cachePath);
+  assert.equal(readHookJevCache("valid", cachePath)?.effort.effort, "medium");
+  fs.writeFileSync(cachePath, JSON.stringify({
+    expired: { ...valid, ts: Date.now() - (6 * 60 * 60 * 1000) - 1 },
+    missingTs: { router: valid.router, effort: valid.effort },
+    badEffort: { ...valid, effort: { effort: "turbo", score: 1, confidence: 0.5 } },
+    malformed: { ts: Date.now(), router: { matchedSkills: "nope" }, effort: valid.effort },
+  }));
+  assert.equal(readHookJevCache("expired", cachePath), null);
+  assert.equal(readHookJevCache("missingTs", cachePath), null);
+  assert.equal(readHookJevCache("badEffort", cachePath), null);
+  assert.equal(readHookJevCache("malformed", cachePath), null);
+  fs.rmSync(cacheDir, { recursive: true, force: true });
+  console.log("  ✓ cache key uses the Jev prompt and malformed or expired entries miss");
+}
+
+const ptyOk = pythonPtyAvailable();
+if (!ptyOk) {
+  console.log("  ! skipping PTY cases: Windows or python3 pty is unavailable");
+} else {
   const home = makeWorkspace("agy-pick-home-");
   const workspace = makeWorkspace("agy-pick-ws-");
   const binDir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-pick-bin-"));
@@ -253,17 +314,18 @@ console.log("Running interactive picker and hook cache tests...\n");
   writeSkill(home, "docker-expert", "docker-expert", "Docker.");
   writeSkill(home, "sql-pro", "sql-pro", "SQL.");
   writeFakeAgy(binDir, outDir);
-  const env = {
-    ...process.env,
+  const env = isolatedEnv({
     HOME: home,
     AGY_SMART_HOME: home,
     PATH: `${binDir}${path.delimiter}${process.env.PATH}`,
-  };
+    TYPESAFE_API_KEY: "",
+  });
+  const pickerWait = "> ";
   try {
     const listed = runPty(["-i"], {
       cwd: workspace,
       env,
-      waits: [{ wait: "empty for none", send: "q\n" }],
+      waits: [{ wait: pickerWait, send: "q\n" }],
     });
     assert.equal(listed.output.includes("docker-expert"), true, listed.output);
     assert.equal(listed.output.includes("sql-pro"), true, listed.output);
@@ -274,7 +336,7 @@ console.log("Running interactive picker and hook cache tests...\n");
       cwd: workspace,
       env,
       waits: [
-        { wait: "empty for none", send: "1\n" },
+        { wait: pickerWait, send: "1\n" },
         { wait: "FAKE_AGY_READY", send: "pty-stdin-ok\n" },
       ],
     });
@@ -288,11 +350,25 @@ console.log("Running interactive picker and hook cache tests...\n");
     assert.equal(fs.readFileSync(path.join(outDir, "stdin.txt"), "utf8").includes("pty-stdin-ok"), true);
     assert.equal(fs.existsSync(path.join(workspace, ".agents", "skills.json")), false);
 
-    const none = runPty(["-i"], {
+    fs.rmSync(path.join(outDir, "skills.json"), { force: true });
+    fs.rmSync(path.join(outDir, "started"), { force: true });
+    const unfiltered = runPty(["-i"], {
       cwd: workspace,
       env,
       waits: [
-        { wait: "empty for none", send: "\n" },
+        { wait: pickerWait, send: "\n" },
+        { wait: "FAKE_AGY_READY", send: "after-empty\n" },
+      ],
+    });
+    assert.equal(unfiltered.code, 0, unfiltered.output);
+    assert.equal(fs.readFileSync(path.join(outDir, "skills.json"), "utf8"), "");
+    assert.equal(fs.existsSync(path.join(workspace, ".agents", "skills.json")), false);
+
+    const none = runPty(["--prompt-interactive"], {
+      cwd: workspace,
+      env,
+      waits: [
+        { wait: pickerWait, send: "none\n" },
         { wait: "FAKE_AGY_READY", send: "after-none\n" },
       ],
     });
@@ -300,9 +376,74 @@ console.log("Running interactive picker and hook cache tests...\n");
     const noneJson = JSON.parse(fs.readFileSync(path.join(outDir, "skills.json"), "utf8"));
     assert.equal(noneJson.exclude.includes("docker-expert"), true);
     assert.equal(noneJson.exclude.includes("sql-pro"), true);
-    console.log("  ✓ PTY picker lists skills, writes exclude, restores stdin, and supports empty selection");
+
+    const invalid = runPty(["-i"], {
+      cwd: workspace,
+      env,
+      waits: [
+        { wait: pickerWait, send: "99\n" },
+        { wait: "Invalid selection", send: "q\n" },
+      ],
+    });
+    assert.equal(invalid.output.includes("Invalid selection"), true, invalid.output);
+    assert.equal(invalid.code, 0, invalid.output);
+
+    const eof = runPty(["-i"], {
+      cwd: workspace,
+      env,
+      waits: [{ wait: pickerWait, send: "\x04" }],
+    });
+    assert.equal(eof.code, 0, eof.output);
+    assert.equal(fs.existsSync(path.join(workspace, ".agents", "skills.json")), false);
+
+    fs.rmSync(path.join(outDir, "started"), { force: true });
+    const interrupted = runPty(["-i"], {
+      cwd: workspace,
+      env,
+      waits: [{ wait: pickerWait, send: "\x03" }],
+    });
+    assert.equal(interrupted.code, 130, interrupted.output);
+    assert.equal(fs.existsSync(path.join(outDir, "started")), false);
+    assert.equal(fs.existsSync(path.join(workspace, ".agents", "skills.json")), false);
+
+    const dryHome = makeWorkspace("agy-pty-dry-home-");
+    writeSkill(dryHome, "docker-expert", "docker-expert", "Docker.");
+    const dry = runPty(["--dry-run", "-i"], {
+      cwd: workspace,
+      env: isolatedEnv({
+        HOME: dryHome,
+        AGY_SMART_HOME: dryHome,
+        PATH: env.PATH,
+        TYPESAFE_API_KEY: "",
+      }),
+      waits: [],
+    });
+    assert.equal(dry.output.includes("Discovered skills:"), false, dry.output);
+    assert.equal(dry.output.includes("dry-run"), true, dry.output);
+    assert.equal(fs.existsSync(path.join(workspace, ".agents", "skills.json")), false);
+    assert.equal(fs.existsSync(path.join(dryHome, ".gemini", "config", "hooks.json")), false);
+    fs.rmSync(dryHome, { recursive: true, force: true });
+
+    fs.rmSync(path.join(outDir, "started"), { force: true });
+    const withPrompt = runPty(["-i", "optimize sql"], {
+      cwd: workspace,
+      env,
+      waits: [{ wait: "FAKE_AGY_READY", send: "prompt-ok\n" }],
+    });
+    assert.equal(withPrompt.output.includes("Discovered skills:"), false, withPrompt.output);
+    assert.equal(fs.existsSync(path.join(outDir, "started")), true);
+
+    fs.rmSync(path.join(outDir, "started"), { force: true });
+    const slashPrompt = runPty(["-i", "/model foo"], {
+      cwd: workspace,
+      env,
+      waits: [{ wait: "FAKE_AGY_READY", send: "slash-ok\n" }],
+    });
+    assert.equal(slashPrompt.output.includes("Discovered skills:"), false, slashPrompt.output);
+    assert.equal(fs.existsSync(path.join(outDir, "started")), true);
+    console.log("  ✓ PTY picker covers select, empty Enter, none, invalid retry, EOF, Ctrl+C, dry-run, and prompted -i");
   } finally {
-    restoreHome();
+    restoreEnv();
     fs.rmSync(home, { recursive: true, force: true });
     fs.rmSync(workspace, { recursive: true, force: true });
     fs.rmSync(binDir, { recursive: true, force: true });
@@ -320,19 +461,18 @@ console.log("Running interactive picker and hook cache tests...\n");
   const started = Date.now();
   const child = spawnSync(process.execPath, [path.join(ROOT, "index.mjs"), "-i"], {
     cwd: workspace,
-    env: {
-      ...process.env,
+    env: isolatedEnv({
       HOME: home,
       AGY_SMART_HOME: home,
       PATH: `${binDir}${path.delimiter}${process.env.PATH}`,
-    },
+    }),
     encoding: "utf8",
     timeout: 5000,
     input: "",
   });
   const elapsed = Date.now() - started;
   assert.equal(child.status, 0, child.stderr || child.stdout);
-  assert.equal(elapsed < 4500, true, `non-tty -i hung for ${elapsed}ms`);
+  assert.equal(elapsed < 2000, true, `non-tty -i hung for ${elapsed}ms`);
   assert.equal((child.stdout || "").includes("Discovered skills:"), false);
   assert.equal(fs.existsSync(path.join(outDir, "started")), true);
   assert.equal(fs.readFileSync(path.join(outDir, "skills.json"), "utf8"), "");
@@ -340,7 +480,7 @@ console.log("Running interactive picker and hook cache tests...\n");
   const dryHome = makeWorkspace("agy-dry-home-");
   const dry = spawnSync(process.execPath, [path.join(ROOT, "index.mjs"), "--dry-run", "-i"], {
     cwd: workspace,
-    env: { ...process.env, HOME: dryHome, AGY_SMART_HOME: dryHome },
+    env: isolatedEnv({ HOME: dryHome, AGY_SMART_HOME: dryHome }),
     encoding: "utf8",
     timeout: 5000,
     input: "",
@@ -353,13 +493,13 @@ console.log("Running interactive picker and hook cache tests...\n");
 
   const withPrompt = spawnSync(process.execPath, [path.join(ROOT, "index.mjs"), "--dry-run", "-i", "optimize sql"], {
     cwd: workspace,
-    env: { ...process.env, HOME: home, AGY_SMART_HOME: home, TYPESAFE_API_KEY: "" },
+    env: isolatedEnv({ HOME: home, AGY_SMART_HOME: home, TYPESAFE_API_KEY: "" }),
     encoding: "utf8",
     timeout: 5000,
   });
   assert.equal((withPrompt.stdout || "").includes("Discovered skills:"), false);
   console.log("  ✓ non-TTY, dry-run, and -i with prompt skip the picker without hanging");
-  restoreHome();
+  restoreEnv();
   fs.rmSync(home, { recursive: true, force: true });
   fs.rmSync(workspace, { recursive: true, force: true });
   fs.rmSync(binDir, { recursive: true, force: true });
@@ -374,7 +514,7 @@ console.log("Running interactive picker and hook cache tests...\n");
   const transcript = path.join(home, "t.jsonl");
   const envUrl = { TYPESAFE_API_URL: `http://127.0.0.1:${stub.port}/v1/systemone` };
   try {
-    writeTranscript(transcript, ["optimize docker build"]);
+    writeTranscript(transcript, [LONG_PROMPT]);
     const first = await runHook({ home, transcript, conversationId: "conv-cache", workspace, extraEnv: envUrl });
     assert.equal(first.stdout.trim(), "{}");
     assert.equal(stub.posts.length, 2, `first turn posts=${stub.posts.length}`);
@@ -388,50 +528,41 @@ console.log("Running interactive picker and hook cache tests...\n");
     const teleSame = JSON.parse(fs.readFileSync(path.join(home, "telemetry.json"), "utf8"));
     assert.equal(teleSame.length, 1);
 
-    writeTranscript(transcript, ["optimize docker build", "optimize docker build"]);
+    writeTranscript(transcript, repeatPrompt(LONG_PROMPT, 2));
     const cachedTurn = await runHook({ home, transcript, conversationId: "conv-cache", workspace, extraEnv: envUrl });
     assert.equal(cachedTurn.stdout.trim(), "{}");
     assert.equal(stub.posts.length, 2, `cache hit posts=${stub.posts.length}`);
     const tele2 = JSON.parse(fs.readFileSync(path.join(home, "telemetry.json"), "utf8"));
     assert.equal(tele2.length, 2);
     assert.equal(tele2[0].cacheHit, true);
-    assert.equal(tele2[0].prompt, "optimize docker build");
+    assert.equal(tele2[0].prompt, LONG_PROMPT);
 
-    writeTranscript(transcript, ["optimize docker build", "optimize docker build", "write a sql query"]);
+    writeTranscript(transcript, [...repeatPrompt(LONG_PROMPT, 2), OTHER_LONG_PROMPT]);
     await runHook({ home, transcript, conversationId: "conv-cache", workspace, extraEnv: envUrl });
     assert.equal(stub.posts.length, 4, `prompt change posts=${stub.posts.length}`);
 
+    writeTranscript(transcript, [...repeatPrompt(LONG_PROMPT, 2), OTHER_LONG_PROMPT, LONG_PROMPT]);
+    await runHook({ home, transcript, conversationId: "conv-cache", workspace, extraEnv: envUrl });
+    assert.equal(stub.posts.length, 4, `repeated long prompt must hit cache even when prevContext changed, posts=${stub.posts.length}`);
+
     writeSkill(workspace, "sql-pro", "sql-pro", "SQL.");
-    writeTranscript(transcript, ["optimize docker build", "optimize docker build", "write a sql query", "optimize docker build"]);
+    writeTranscript(transcript, [...repeatPrompt(LONG_PROMPT, 2), OTHER_LONG_PROMPT, LONG_PROMPT, LONG_PROMPT]);
     await runHook({ home, transcript, conversationId: "conv-cache", workspace, extraEnv: envUrl });
     assert.equal(stub.posts.length, 6, `skill set change posts=${stub.posts.length}`);
 
     fs.writeFileSync(path.join(home, "agy-smart.config.json"), JSON.stringify({ threshold: 0.8, maxSkills: 3 }));
-    writeTranscript(transcript, [
-      "optimize docker build",
-      "optimize docker build",
-      "write a sql query",
-      "optimize docker build",
-      "optimize docker build",
-    ]);
+    writeTranscript(transcript, [...repeatPrompt(LONG_PROMPT, 2), OTHER_LONG_PROMPT, ...repeatPrompt(LONG_PROMPT, 3)]);
     await runHook({ home, transcript, conversationId: "conv-cache", workspace, extraEnv: envUrl });
     assert.equal(stub.posts.length, 8, `config change posts=${stub.posts.length}`);
 
     fs.writeFileSync(path.join(home, "agy-smart.config.json"), JSON.stringify({ threshold: 0.8, maxSkills: 3, profile: "prod" }));
-    writeTranscript(transcript, [
-      "optimize docker build",
-      "optimize docker build",
-      "write a sql query",
-      "optimize docker build",
-      "optimize docker build",
-      "optimize docker build",
-    ]);
+    writeTranscript(transcript, [...repeatPrompt(LONG_PROMPT, 2), OTHER_LONG_PROMPT, ...repeatPrompt(LONG_PROMPT, 4)]);
     await runHook({ home, transcript, conversationId: "conv-cache", workspace, extraEnv: envUrl });
     assert.equal(stub.posts.length, 10, `profile change posts=${stub.posts.length}`);
     console.log("  ✓ hook cache hits across turns and misses on prompt, skills, config, or profile changes");
   } finally {
     stub.server.close();
-    restoreHome();
+    restoreEnv();
     fs.rmSync(home, { recursive: true, force: true });
     fs.rmSync(workspace, { recursive: true, force: true });
   }
@@ -445,19 +576,44 @@ console.log("Running interactive picker and hook cache tests...\n");
   const transcript = path.join(home, "t.jsonl");
   const envUrl = { TYPESAFE_API_URL: `http://127.0.0.1:${stub.port}/v1/systemone` };
   try {
-    writeTranscript(transcript, ["optimize docker build"]);
+    writeTranscript(transcript, [LONG_PROMPT]);
     const first = await runHook({ home, transcript, conversationId: "conv-err", workspace, extraEnv: envUrl });
     assert.equal(first.stdout.trim(), "{}");
     assert.equal(stub.posts.length, 2);
     assert.equal(fs.existsSync(path.join(home, "hook-jev-cache.json")), false);
 
-    writeTranscript(transcript, ["optimize docker build", "optimize docker build"]);
+    writeTranscript(transcript, repeatPrompt(LONG_PROMPT, 2));
     await runHook({ home, transcript, conversationId: "conv-err", workspace, extraEnv: envUrl });
     assert.equal(stub.posts.length, 4, "failed Jev results must not be cached");
     console.log("  ✓ hook does not cache Jev errors");
   } finally {
     stub.server.close();
-    restoreHome();
+    restoreEnv();
+    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(workspace, { recursive: true, force: true });
+  }
+}
+
+{
+  const stub = await startJevStub({ emptyAnswers: true });
+  const home = makeWorkspace("agy-hook-empty-");
+  const workspace = makeWorkspace("agy-hook-empty-ws-");
+  writeSkill(workspace, "docker-expert", "docker-expert", "Docker.");
+  const transcript = path.join(home, "t.jsonl");
+  const envUrl = { TYPESAFE_API_URL: `http://127.0.0.1:${stub.port}/v1/systemone` };
+  try {
+    writeTranscript(transcript, [LONG_PROMPT]);
+    await runHook({ home, transcript, conversationId: "conv-empty", workspace, extraEnv: envUrl });
+    assert.equal(stub.posts.length, 2);
+    assert.equal(fs.existsSync(path.join(home, "hook-jev-cache.json")), false);
+
+    writeTranscript(transcript, repeatPrompt(LONG_PROMPT, 2));
+    await runHook({ home, transcript, conversationId: "conv-empty", workspace, extraEnv: envUrl });
+    assert.equal(stub.posts.length, 4, "200 responses with no answers must not be cached");
+    console.log("  ✓ hook does not cache 200 responses that carried no answers");
+  } finally {
+    stub.server.close();
+    restoreEnv();
     fs.rmSync(home, { recursive: true, force: true });
     fs.rmSync(workspace, { recursive: true, force: true });
   }
@@ -472,25 +628,25 @@ console.log("Running interactive picker and hook cache tests...\n");
   fs.writeFileSync(path.join(home, "hook-jev-cache.json"), "{not json");
   const envUrl = { TYPESAFE_API_URL: `http://127.0.0.1:${stub.port}/v1/systemone` };
   try {
-    writeTranscript(transcript, ["optimize docker build"]);
+    writeTranscript(transcript, [LONG_PROMPT]);
     const first = await runHook({ home, transcript, conversationId: "conv-corrupt", workspace, extraEnv: envUrl });
     assert.equal(first.stdout.trim(), "{}");
     assert.equal(stub.posts.length, 2);
 
     fs.rmSync(path.join(home, "hook-jev-cache.json"), { force: true });
     fs.mkdirSync(path.join(home, "hook-jev-cache.json"));
-    writeTranscript(transcript, ["optimize docker build", "write a sql query"]);
+    writeTranscript(transcript, [LONG_PROMPT, OTHER_LONG_PROMPT]);
     const second = await runHook({ home, transcript, conversationId: "conv-corrupt", workspace, extraEnv: envUrl });
     assert.equal(second.stdout.trim(), "{}");
     assert.equal(stub.posts.length, 4);
     console.log("  ✓ corrupt or unwritable hook cache is ignored");
   } finally {
     stub.server.close();
-    restoreHome();
+    restoreEnv();
     fs.rmSync(home, { recursive: true, force: true });
     fs.rmSync(workspace, { recursive: true, force: true });
   }
 }
 
-restoreHome();
+restoreEnv();
 console.log("\nAll interactive picker and hook cache tests passed.");

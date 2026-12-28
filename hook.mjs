@@ -2,7 +2,7 @@
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { scanSkills, queryJevRouter, inferEffortLevel, stripSlashCommands, extractModel, loadConfig, loadEnv, estimateTokens, getTelemetryPath, resolveProfile, isDirectRun, getAgySmartHome, atomicWriteJson } from "./index.mjs";
+import { scanSkills, queryJevRouter, inferEffortLevel, stripSlashCommands, extractModel, loadConfig, loadEnv, estimateTokens, getTelemetryPath, resolveProfile, isDirectRun, getAgySmartHome, atomicWriteJson, enrichShortPrompt } from "./index.mjs";
 import { saveTelemetry, extractModelFromSettings } from "./dashboard.mjs";
 
 export function alreadyLogged(prompt, stepIndex, telemetryPath = getTelemetryPath(), conversationKey = "", turnKey = "") {
@@ -24,6 +24,31 @@ export function getHookJevCachePath() {
   return path.join(getAgySmartHome(), "hook-jev-cache.json");
 }
 
+const HOOK_JEV_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
+const HOOK_JEV_EFFORTS = new Set(["low", "medium", "high"]);
+
+function isPlainObject(value) {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function isFiniteNumberRecord(value) {
+  if (!isPlainObject(value)) return false;
+  return Object.values(value).every((n) => typeof n === "number" && Number.isFinite(n));
+}
+
+function parseHookJevCacheEntry(hit, now = Date.now()) {
+  if (!isPlainObject(hit)) return null;
+  if (typeof hit.ts !== "number" || !Number.isFinite(hit.ts)) return null;
+  if (now - hit.ts > HOOK_JEV_CACHE_TTL_MS) return null;
+  if (!isPlainObject(hit.router) || !Array.isArray(hit.router.matchedSkills)) return null;
+  if (!hit.router.matchedSkills.every((name) => typeof name === "string")) return null;
+  if (!isFiniteNumberRecord(hit.router.probabilities) || !isFiniteNumberRecord(hit.router.rawProbabilities)) return null;
+  if (!isPlainObject(hit.effort) || !HOOK_JEV_EFFORTS.has(hit.effort.effort)) return null;
+  if (typeof hit.effort.score !== "number" || !Number.isFinite(hit.effort.score)) return null;
+  if (typeof hit.effort.confidence !== "number" || !Number.isFinite(hit.effort.confidence)) return null;
+  return hit;
+}
+
 export function getHookJevCacheKey({ prompt = "", prevContext = "", skills = [], config = {} } = {}) {
   const skillPart = (Array.isArray(skills) ? skills : []).map((s) => [
     s?.name || "",
@@ -31,8 +56,7 @@ export function getHookJevCacheKey({ prompt = "", prevContext = "", skills = [],
     s?.dirPath || "",
   ]);
   const payload = JSON.stringify({
-    prompt,
-    prevContext: prevContext || "",
+    jevPrompt: enrichShortPrompt(prompt, prevContext),
     skills: skillPart,
     threshold: config?.threshold,
     maxSkills: config?.maxSkills,
@@ -48,40 +72,51 @@ export function readHookJevCache(key, cachePath = getHookJevCachePath()) {
   try {
     if (!fs.existsSync(cachePath)) return null;
     const store = JSON.parse(fs.readFileSync(cachePath, "utf8"));
-    if (!store || typeof store !== "object" || Array.isArray(store)) return null;
-    const hit = store[key];
-    if (!hit || typeof hit !== "object" || !hit.router || !hit.effort) return null;
-    if (!Array.isArray(hit.router.matchedSkills)) return null;
-    return hit;
+    if (!isPlainObject(store)) return null;
+    return parseHookJevCacheEntry(store[key]);
   } catch {
     return null;
   }
 }
 
 export function writeHookJevCache(key, entry, cachePath = getHookJevCachePath()) {
-  if (!key || !entry?.router || !entry?.effort) return;
-  if (entry.router.error || entry.effort.error) return;
+  if (!key || entry?.router?.error || entry?.effort?.error) return;
+  const normalized = parseHookJevCacheEntry({
+    ts: typeof entry?.ts === "number" ? entry.ts : Date.now(),
+    router: {
+      matchedSkills: entry?.router?.matchedSkills,
+      probabilities: entry?.router?.probabilities,
+      rawProbabilities: entry?.router?.rawProbabilities,
+    },
+    effort: {
+      effort: entry?.effort?.effort,
+      score: entry?.effort?.score,
+      confidence: entry?.effort?.confidence,
+    },
+  });
+  if (!normalized) return;
+  if (!Object.keys(normalized.router.probabilities).length && !Object.keys(normalized.router.rawProbabilities).length) return;
   try {
     let store = {};
     if (fs.existsSync(cachePath)) {
       try {
         const parsed = JSON.parse(fs.readFileSync(cachePath, "utf8"));
-        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) store = parsed;
+        if (isPlainObject(parsed)) store = parsed;
       } catch {
         store = {};
       }
     }
     store[key] = {
-      ts: typeof entry.ts === "number" ? entry.ts : Date.now(),
+      ts: normalized.ts,
       router: {
-        matchedSkills: entry.router.matchedSkills || [],
-        probabilities: entry.router.probabilities || {},
-        rawProbabilities: entry.router.rawProbabilities || {},
+        matchedSkills: normalized.router.matchedSkills,
+        probabilities: normalized.router.probabilities,
+        rawProbabilities: normalized.router.rawProbabilities,
       },
       effort: {
-        effort: entry.effort.effort,
-        score: entry.effort.score,
-        confidence: entry.effort.confidence,
+        effort: normalized.effort.effort,
+        score: normalized.effort.score,
+        confidence: normalized.effort.confidence,
       },
     };
     const entries = Object.entries(store).sort((a, b) => (b[1]?.ts || 0) - (a[1]?.ts || 0)).slice(0, 200);
