@@ -1,14 +1,10 @@
 import assert from "node:assert/strict";
-import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as http from "node:http";
-import * as net from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
 import { spawn } from "node:child_process";
-import { fileURLToPath } from "node:url";
 
-const ROOT = path.dirname(fileURLToPath(import.meta.url));
 const PREV_HOME = process.env.HOME;
 const PREV_USERPROFILE = process.env.USERPROFILE;
 const PREV_AGY_HOME = process.env.AGY_SMART_HOME;
@@ -97,138 +93,16 @@ function findBrowser() {
   throw new Error("No Chrome, Chromium, or Edge browser found. Set CHROME_PATH to the browser executable.");
 }
 
-function encodeWsFrame(text) {
-  const payload = Buffer.from(text);
-  const mask = crypto.randomBytes(4);
-  const masked = Buffer.alloc(payload.length);
-  for (let i = 0; i < payload.length; i++) masked[i] = payload[i] ^ mask[i % 4];
-  let header;
-  if (payload.length < 126) {
-    header = Buffer.alloc(6);
-    header[0] = 0x81;
-    header[1] = 0x80 | payload.length;
-    mask.copy(header, 2);
-  } else if (payload.length < 65536) {
-    header = Buffer.alloc(8);
-    header[0] = 0x81;
-    header[1] = 0x80 | 126;
-    header.writeUInt16BE(payload.length, 2);
-    mask.copy(header, 4);
-  } else {
-    header = Buffer.alloc(14);
-    header[0] = 0x81;
-    header[1] = 0x80 | 127;
-    header.writeUInt32BE(0, 2);
-    header.writeUInt32BE(payload.length, 6);
-    mask.copy(header, 10);
-  }
-  return Buffer.concat([header, masked]);
-}
-
-function connectBuiltinWebSocket(wsUrl) {
-  const url = new URL(wsUrl);
-  const key = crypto.randomBytes(16).toString("base64");
-  return new Promise((resolve, reject) => {
-    const socket = net.connect({ host: url.hostname, port: Number(url.port) || 80 }, () => {
-      socket.write(
-        `GET ${url.pathname}${url.search} HTTP/1.1\r\n` +
-        `Host: ${url.host}\r\n` +
-        "Upgrade: websocket\r\n" +
-        "Connection: Upgrade\r\n" +
-        `Sec-WebSocket-Key: ${key}\r\n` +
-        "Sec-WebSocket-Version: 13\r\n\r\n"
-      );
-    });
-    const listeners = { open: [], message: [], error: [], close: [] };
-    let handshake = Buffer.alloc(0);
-    let upgraded = false;
-    let pending = Buffer.alloc(0);
-    const api = {
-      addEventListener(type, fn) { listeners[type]?.push(fn); },
-      removeEventListener(type, fn) {
-        listeners[type] = (listeners[type] || []).filter((item) => item !== fn);
-      },
-      send(text) { socket.write(encodeWsFrame(text)); },
-      close() { socket.end(); },
-    };
-    const emit = (type, event) => {
-      for (const fn of listeners[type] || []) fn(event);
-    };
-    socket.on("error", (err) => {
-      emit("error", err);
-      if (!upgraded) reject(err);
-    });
-    socket.on("close", () => emit("close", {}));
-    socket.on("data", (chunk) => {
-      if (!upgraded) {
-        handshake = Buffer.concat([handshake, chunk]);
-        const idx = handshake.indexOf("\r\n\r\n");
-        if (idx === -1) return;
-        const head = handshake.slice(0, idx).toString("utf8");
-        if (!/^HTTP\/1\.1 101/i.test(head)) {
-          const err = new Error(`WebSocket upgrade failed: ${head.split("\r\n")[0]}`);
-          emit("error", err);
-          reject(err);
-          socket.destroy();
-          return;
-        }
-        upgraded = true;
-        pending = handshake.slice(idx + 4);
-        emit("open", {});
-        resolve(api);
-      } else {
-        pending = Buffer.concat([pending, chunk]);
-      }
-      while (pending.length >= 2) {
-        const opcode = pending[0] & 0x0f;
-        const masked = Boolean(pending[1] & 0x80);
-        let len = pending[1] & 0x7f;
-        let offset = 2;
-        if (len === 126) {
-          if (pending.length < 4) return;
-          len = pending.readUInt16BE(2);
-          offset = 4;
-        } else if (len === 127) {
-          if (pending.length < 10) return;
-          len = Number(pending.readUInt32BE(6));
-          offset = 10;
-        }
-        const maskLen = masked ? 4 : 0;
-        if (pending.length < offset + maskLen + len) return;
-        let payload = pending.slice(offset + maskLen, offset + maskLen + len);
-        if (masked) {
-          const mask = pending.slice(offset, offset + 4);
-          payload = Buffer.from(payload.map((b, i) => b ^ mask[i % 4]));
-        }
-        pending = pending.slice(offset + maskLen + len);
-        if (opcode === 0x8) {
-          socket.end();
-          return;
-        }
-        if (opcode === 0x9) {
-          const pong = Buffer.alloc(2 + payload.length);
-          pong[0] = 0x8a;
-          pong[1] = payload.length;
-          payload.copy(pong, 2);
-          socket.write(pong);
-          continue;
-        }
-        if (opcode === 0x1 || opcode === 0x2) emit("message", { data: payload.toString("utf8") });
-      }
-    });
-  });
-}
-
 async function connectCdp(wsUrl) {
-  if (typeof WebSocket === "function") {
-    const ws = new WebSocket(wsUrl);
-    await new Promise((resolve, reject) => {
-      ws.addEventListener("open", resolve);
-      ws.addEventListener("error", reject);
-    });
-    return ws;
+  if (typeof WebSocket !== "function") {
+    throw new Error("global WebSocket is missing; this Node cannot run the dashboard browser test");
   }
-  return connectBuiltinWebSocket(wsUrl);
+  const ws = new WebSocket(wsUrl);
+  await new Promise((resolve, reject) => {
+    ws.addEventListener("open", resolve);
+    ws.addEventListener("error", reject);
+  });
+  return ws;
 }
 
 function cdp(ws, method, params = {}, timeoutMs = 10000) {
@@ -417,6 +291,26 @@ try {
   assert.equal(rendered.imgCount, 0, "skill name HTML must not become an img element");
   assert.equal(rendered.alertScripts, 0, "skill name HTML must not become a script");
   assert.equal(pageErrors.length, 0, `page JavaScript errors: ${pageErrors.join(" | ")}`);
+
+  let bootstrapState = { css: false, js: false };
+  try {
+    bootstrapState = await waitFor(async () => {
+      const result = await cdp(ws, "Runtime.evaluate", {
+        expression: `({
+          css: Boolean(getComputedStyle(document.documentElement).getPropertyValue("--bs-body-font-family").trim()),
+          js: typeof bootstrap !== "undefined" && typeof bootstrap.Modal === "function"
+        })`,
+        returnByValue: true,
+      });
+      const value = result.result?.value;
+      if (value) bootstrapState = value;
+      return value?.css && value?.js ? value : null;
+    }, 10000, "Bootstrap CSS and JS");
+  } catch {
+    if (!bootstrapState.css) throw new Error("Bootstrap CSS did not load from the CDN");
+    if (!bootstrapState.js) throw new Error("Bootstrap JS did not load from the CDN");
+    throw new Error("Bootstrap did not load from the CDN");
+  }
 
   const layout = await waitFor(async () => {
     const result = await cdp(ws, "Runtime.evaluate", {

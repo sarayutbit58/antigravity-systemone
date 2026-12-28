@@ -2069,8 +2069,9 @@ export function parsePickerSelection(input, skills = []) {
   const lowered = raw.toLowerCase();
   if (lowered === "q") return { status: "cancelled", exitCode: 0 };
   if (lowered === "none") return { status: "selected", skillNames: [] };
-  if (lowered === "all") return { status: "selected", skillNames: skills.map((s) => s.name).filter(Boolean) };
+  if (lowered === "all") return { status: "unfiltered" };
   const parts = raw.split(/[,\s]+/).filter(Boolean);
+  if (!parts.length) return { status: "invalid" };
   const skillNames = [];
   const seen = new Set();
   for (const part of parts) {
@@ -2086,22 +2087,22 @@ export function parsePickerSelection(input, skills = []) {
   return { status: "selected", skillNames };
 }
 
-export function restorePickerStdin(stdin = process.stdin) {
+function restorePickerStdin(stdin = process.stdin) {
   try {
     if (stdin?.isTTY && typeof stdin.setRawMode === "function") stdin.setRawMode(false);
   } catch {}
   try { stdin?.pause?.(); } catch {}
 }
 
-export async function promptSkillPicker(skills, options = {}) {
-  const stdin = options.stdin || process.stdin;
-  const stdout = options.stdout || process.stdout;
+async function promptSkillPicker(skills) {
+  const stdin = process.stdin;
+  const stdout = process.stdout;
   stdout.write("Discovered skills:\n");
   skills.forEach((skill, i) => {
     const desc = skill.description ? ` — ${skill.description}` : "";
     stdout.write(`  ${i + 1}. ${skill.name}${desc}\n`);
   });
-  stdout.write('Enter numbers separated by commas, "all", empty to keep every skill, "none" to hide every skill, or q to cancel.\n');
+  stdout.write('Enter numbers separated by commas, "all" or empty to keep every skill, "none" to hide every skill, or q to cancel.\n');
 
   const rl = readline.createInterface({
     input: stdin,

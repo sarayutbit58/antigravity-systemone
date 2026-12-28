@@ -106,19 +106,7 @@ export function writeHookJevCache(key, entry, cachePath = getHookJevCachePath())
         store = {};
       }
     }
-    store[key] = {
-      ts: normalized.ts,
-      router: {
-        matchedSkills: normalized.router.matchedSkills,
-        probabilities: normalized.router.probabilities,
-        rawProbabilities: normalized.router.rawProbabilities,
-      },
-      effort: {
-        effort: normalized.effort.effort,
-        score: normalized.effort.score,
-        confidence: normalized.effort.confidence,
-      },
-    };
+    store[key] = normalized;
     const entries = Object.entries(store).sort((a, b) => (b[1]?.ts || 0) - (a[1]?.ts || 0)).slice(0, 200);
     atomicWriteJson(cachePath, Object.fromEntries(entries));
   } catch {}
@@ -240,16 +228,16 @@ async function main() {
         if (cached) {
           cacheHit = true;
           result = {
-            matchedSkills: cached.router.matchedSkills || [],
-            probabilities: cached.router.probabilities || {},
-            rawProbabilities: cached.router.rawProbabilities || {},
+            matchedSkills: cached.router.matchedSkills,
+            probabilities: cached.router.probabilities,
+            rawProbabilities: cached.router.rawProbabilities,
             latencyMs: 0,
             cacheHit: true,
           };
           effortResult = {
-            effort: cached.effort.effort || "medium",
-            score: typeof cached.effort.score === "number" ? cached.effort.score : 1,
-            confidence: typeof cached.effort.confidence === "number" ? cached.effort.confidence : 0,
+            effort: cached.effort.effort,
+            score: cached.effort.score,
+            confidence: cached.effort.confidence,
             latencyMs: 0,
           };
         } else {

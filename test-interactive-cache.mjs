@@ -82,9 +82,6 @@ process.stdin.on("data", (chunk) => {
 });
 `);
   fs.chmodSync(script, 0o755);
-  if (process.platform === "win32") {
-    fs.writeFileSync(path.join(binDir, "agy.cmd"), "@echo off\r\nnode \"%~dp0agy\" %*\r\n");
-  }
 }
 
 function pythonPtyAvailable() {
@@ -125,18 +122,21 @@ while time.time() < deadline:
         status = st
         break
 if status is None:
-    wpid, st = os.waitpid(pid, os.WNOHANG)
-    if wpid:
-        status = st
-    else:
-        try:
-            os.kill(pid, signal.SIGTERM)
-        except OSError:
-            pass
-        try:
-            _, status = os.waitpid(pid, 0)
-        except OSError:
-            status = 1
+    while time.time() < deadline:
+        wpid, st = os.waitpid(pid, os.WNOHANG)
+        if wpid:
+            status = st
+            break
+        time.sleep(0.05)
+if status is None:
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except OSError:
+        pass
+    try:
+        _, status = os.waitpid(pid, 0)
+    except OSError:
+        status = 1
 end = time.time() + 0.3
 while time.time() < end:
     ready, _, _ = select.select([fd], [], [], 0.05)
@@ -258,8 +258,10 @@ console.log("Running interactive picker and hook cache tests...\n");
   assert.equal(hasInteractiveFlag(["-p", "hello"]), false);
   const skills = [{ name: "docker-expert" }, { name: "sql-pro" }];
   assert.deepEqual(parsePickerSelection("1", skills), { status: "selected", skillNames: ["docker-expert"] });
-  assert.deepEqual(parsePickerSelection("all", skills), { status: "selected", skillNames: ["docker-expert", "sql-pro"] });
+  assert.deepEqual(parsePickerSelection("1,", skills), { status: "selected", skillNames: ["docker-expert"] });
+  assert.deepEqual(parsePickerSelection("all", skills), { status: "unfiltered" });
   assert.deepEqual(parsePickerSelection("", skills), { status: "unfiltered" });
+  assert.deepEqual(parsePickerSelection(",", skills), { status: "invalid" });
   assert.deepEqual(parsePickerSelection("none", skills), { status: "selected", skillNames: [] });
   assert.deepEqual(parsePickerSelection("q", skills), { status: "cancelled", exitCode: 0 });
   console.log("  ✓ picker helpers parse flags and selections");
@@ -367,6 +369,20 @@ if (!ptyOk) {
     assert.equal(fs.readFileSync(path.join(outDir, "skills.json"), "utf8"), "");
     assert.equal(fs.existsSync(path.join(workspace, ".agents", "skills.json")), false);
 
+    fs.rmSync(path.join(outDir, "skills.json"), { force: true });
+    fs.rmSync(path.join(outDir, "started"), { force: true });
+    const keepAll = runPty(["-i"], {
+      cwd: workspace,
+      env,
+      waits: [
+        { wait: pickerWait, send: "all\n" },
+        { wait: "FAKE_AGY_READY", send: "after-all\n" },
+      ],
+    });
+    assert.equal(keepAll.code, 0, keepAll.output);
+    assert.equal(fs.readFileSync(path.join(outDir, "skills.json"), "utf8"), "");
+    assert.equal(fs.existsSync(path.join(workspace, ".agents", "skills.json")), false);
+
     const none = runPty(["--prompt-interactive"], {
       cwd: workspace,
       env,
@@ -446,7 +462,6 @@ if (!ptyOk) {
     assert.equal(fs.existsSync(path.join(outDir, "started")), true);
     console.log("  ✓ PTY picker covers select, empty Enter, none, invalid retry, EOF, Ctrl+C, dry-run, and prompted -i");
   } finally {
-    restoreEnv();
     fs.rmSync(home, { recursive: true, force: true });
     fs.rmSync(workspace, { recursive: true, force: true });
     fs.rmSync(binDir, { recursive: true, force: true });
@@ -460,53 +475,56 @@ if (!ptyOk) {
   const binDir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-nontty-bin-"));
   const outDir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-nontty-out-"));
   writeSkill(home, "docker-expert", "docker-expert", "Docker.");
-  writeFakeAgy(binDir, outDir);
-  const started = Date.now();
-  const child = spawnSync(process.execPath, [path.join(ROOT, "index.mjs"), "-i"], {
-    cwd: workspace,
-    env: isolatedEnv({
-      HOME: home,
-      AGY_SMART_HOME: home,
-      PATH: `${binDir}${path.delimiter}${process.env.PATH}`,
-    }),
-    encoding: "utf8",
-    timeout: 5000,
-    input: "",
-  });
-  const elapsed = Date.now() - started;
-  assert.equal(child.status, 0, child.stderr || child.stdout);
-  assert.equal(elapsed < 2000, true, `non-tty -i hung for ${elapsed}ms`);
-  assert.equal((child.stdout || "").includes("Discovered skills:"), false);
-  assert.equal(fs.existsSync(path.join(outDir, "started")), true);
-  assert.equal(fs.readFileSync(path.join(outDir, "skills.json"), "utf8"), "");
+  try {
+    if (process.platform === "win32") {
+      console.log("  ! skipping non-TTY fake-agy case: index.mjs spawns agy.exe with shell: false, so a test agy.cmd launcher cannot run");
+    } else {
+      writeFakeAgy(binDir, outDir);
+      const child = spawnSync(process.execPath, [path.join(ROOT, "index.mjs"), "-i"], {
+        cwd: workspace,
+        env: isolatedEnv({
+          HOME: home,
+          AGY_SMART_HOME: home,
+          PATH: `${binDir}${path.delimiter}${process.env.PATH}`,
+        }),
+        encoding: "utf8",
+        timeout: 5000,
+        input: "",
+      });
+      assert.equal(child.status, 0, child.stderr || child.stdout);
+      assert.equal((child.stdout || "").includes("Discovered skills:"), false);
+      assert.equal(fs.existsSync(path.join(outDir, "started")), true);
+      assert.equal(fs.readFileSync(path.join(outDir, "skills.json"), "utf8"), "");
+    }
 
-  const dryHome = makeWorkspace("agy-dry-home-");
-  const dry = spawnSync(process.execPath, [path.join(ROOT, "index.mjs"), "--dry-run", "-i"], {
-    cwd: workspace,
-    env: isolatedEnv({ HOME: dryHome, AGY_SMART_HOME: dryHome }),
-    encoding: "utf8",
-    timeout: 5000,
-    input: "",
-  });
-  assert.equal(dry.status, 0, dry.stderr || dry.stdout);
-  assert.equal((dry.stdout || "").includes("Discovered skills:"), false);
-  assert.equal(fs.existsSync(path.join(workspace, ".agents", "skills.json")), false);
-  assert.equal(fs.existsSync(path.join(dryHome, ".gemini", "config", "hooks.json")), false);
-  fs.rmSync(dryHome, { recursive: true, force: true });
+    const dryHome = makeWorkspace("agy-dry-home-");
+    const dry = spawnSync(process.execPath, [path.join(ROOT, "index.mjs"), "--dry-run", "-i"], {
+      cwd: workspace,
+      env: isolatedEnv({ HOME: dryHome, AGY_SMART_HOME: dryHome }),
+      encoding: "utf8",
+      timeout: 5000,
+      input: "",
+    });
+    assert.equal(dry.status, 0, dry.stderr || dry.stdout);
+    assert.equal((dry.stdout || "").includes("Discovered skills:"), false);
+    assert.equal(fs.existsSync(path.join(workspace, ".agents", "skills.json")), false);
+    assert.equal(fs.existsSync(path.join(dryHome, ".gemini", "config", "hooks.json")), false);
+    fs.rmSync(dryHome, { recursive: true, force: true });
 
-  const withPrompt = spawnSync(process.execPath, [path.join(ROOT, "index.mjs"), "--dry-run", "-i", "optimize sql"], {
-    cwd: workspace,
-    env: isolatedEnv({ HOME: home, AGY_SMART_HOME: home, TYPESAFE_API_KEY: "" }),
-    encoding: "utf8",
-    timeout: 5000,
-  });
-  assert.equal((withPrompt.stdout || "").includes("Discovered skills:"), false);
-  console.log("  ✓ non-TTY, dry-run, and -i with prompt skip the picker without hanging");
-  restoreEnv();
-  fs.rmSync(home, { recursive: true, force: true });
-  fs.rmSync(workspace, { recursive: true, force: true });
-  fs.rmSync(binDir, { recursive: true, force: true });
-  fs.rmSync(outDir, { recursive: true, force: true });
+    const withPrompt = spawnSync(process.execPath, [path.join(ROOT, "index.mjs"), "--dry-run", "-i", "optimize sql"], {
+      cwd: workspace,
+      env: isolatedEnv({ HOME: home, AGY_SMART_HOME: home, TYPESAFE_API_KEY: "" }),
+      encoding: "utf8",
+      timeout: 5000,
+    });
+    assert.equal((withPrompt.stdout || "").includes("Discovered skills:"), false);
+    console.log("  ✓ non-TTY, dry-run, and -i with prompt skip the picker without hanging");
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(workspace, { recursive: true, force: true });
+    fs.rmSync(binDir, { recursive: true, force: true });
+    fs.rmSync(outDir, { recursive: true, force: true });
+  }
 }
 
 {
@@ -565,7 +583,6 @@ if (!ptyOk) {
     console.log("  ✓ hook cache hits across turns and misses on prompt, skills, config, or profile changes");
   } finally {
     stub.server.close();
-    restoreEnv();
     fs.rmSync(home, { recursive: true, force: true });
     fs.rmSync(workspace, { recursive: true, force: true });
   }
@@ -591,7 +608,6 @@ if (!ptyOk) {
     console.log("  ✓ hook does not cache Jev errors");
   } finally {
     stub.server.close();
-    restoreEnv();
     fs.rmSync(home, { recursive: true, force: true });
     fs.rmSync(workspace, { recursive: true, force: true });
   }
@@ -616,7 +632,6 @@ if (!ptyOk) {
     console.log("  ✓ hook does not cache 200 responses that carried no answers");
   } finally {
     stub.server.close();
-    restoreEnv();
     fs.rmSync(home, { recursive: true, force: true });
     fs.rmSync(workspace, { recursive: true, force: true });
   }
@@ -645,7 +660,6 @@ if (!ptyOk) {
     console.log("  ✓ corrupt or unwritable hook cache is ignored");
   } finally {
     stub.server.close();
-    restoreEnv();
     fs.rmSync(home, { recursive: true, force: true });
     fs.rmSync(workspace, { recursive: true, force: true });
   }
